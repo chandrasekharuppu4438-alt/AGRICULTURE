@@ -1,0 +1,6 @@
+{
+  "name": "AgriMarket AI — Andhra Pradesh & Telangana",
+  "description": "Bilingual (English & Telugu) real-time mandi analytics, 5-year historical weather & price intelligence, next-year crop predictor, and Gemini agronomy workspace strictly for Andhra Pradesh and Telangana.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

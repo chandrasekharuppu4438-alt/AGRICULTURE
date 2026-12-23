@@ -1,0 +1,145 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user account profile storing bilingual preference and identity metadata.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "email": { "type": "string", "maxLength": 200 },
+        "preferredLang": { "type": "string", "enum": ["en", "te"], "maxLength": 5 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "email", "preferredLang", "createdAt", "updatedAt"]
+    },
+    "MarketObservation": {
+      "title": "MarketObservation",
+      "description": "Farmer-logged daily mandi price observation (highest priority overlay labeled MANUAL_USER).",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "date": { "type": "string", "maxLength": 10, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "state": { "type": "string", "enum": ["Andhra Pradesh", "Telangana"], "maxLength": 30 },
+        "district": { "type": "string", "maxLength": 60 },
+        "mandi": { "type": "string", "maxLength": 80 },
+        "commodityId": { "type": "string", "maxLength": 40, "pattern": "^[a-z0-9_]+$" },
+        "modalPrice": { "type": "number" },
+        "minPrice": { "type": "number" },
+        "maxPrice": { "type": "number" },
+        "arrivalsTonnes": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "date", "state", "district", "mandi", "commodityId", "modalPrice", "minPrice", "maxPrice", "arrivalsTonnes", "notes", "createdAt", "updatedAt"]
+    },
+    "ProduceListing": {
+      "title": "ProduceListing",
+      "description": "Direct-sell produce listing created by an authenticated farmer.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "state": { "type": "string", "enum": ["Andhra Pradesh", "Telangana"], "maxLength": 30 },
+        "district": { "type": "string", "maxLength": 60 },
+        "mandi": { "type": "string", "maxLength": 80 },
+        "commodityId": { "type": "string", "maxLength": 40, "pattern": "^[a-z0-9_]+$" },
+        "quantityQuintals": { "type": "number" },
+        "askingPriceRsQ": { "type": "number" },
+        "grade": { "type": "string", "enum": ["FAQ", "Grade A", "Superfine", "Organic"], "maxLength": 24 },
+        "contactPhone": { "type": "string", "maxLength": 20 },
+        "status": { "type": "string", "enum": ["active", "sold", "closed"], "maxLength": 16 },
+        "notes": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "state", "district", "mandi", "commodityId", "quantityQuintals", "askingPriceRsQ", "grade", "contactPhone", "status", "notes", "createdAt", "updatedAt"]
+    },
+    "SoilReport": {
+      "title": "SoilReport",
+      "description": "User-entered Soil Health Card metrics (N/P/K/pH/EC/Moisture) used in Crop Health screening.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "district": { "type": "string", "maxLength": 60 },
+        "commodityId": { "type": "string", "maxLength": 40, "pattern": "^[a-z0-9_]+$" },
+        "testDate": { "type": "string", "maxLength": 10, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "nitrogen": { "type": "number" },
+        "phosphorus": { "type": "number" },
+        "potassium": { "type": "number" },
+        "ph": { "type": "number" },
+        "ec": { "type": "number" },
+        "moisture": { "type": "number" },
+        "summaryNote": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "district", "commodityId", "testDate", "nitrogen", "phosphorus", "potassium", "ph", "ec", "moisture", "summaryNote", "createdAt", "updatedAt"]
+    },
+    "InsuranceDraft": {
+      "title": "InsuranceDraft",
+      "description": "PMFBY crop insurance preparation summary draft (Prepared, NOT submitted).",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "farmerName": { "type": "string", "maxLength": 120 },
+        "state": { "type": "string", "enum": ["Andhra Pradesh", "Telangana"], "maxLength": 30 },
+        "district": { "type": "string", "maxLength": 60 },
+        "commodityId": { "type": "string", "maxLength": 40, "pattern": "^[a-z0-9_]+$" },
+        "season": { "type": "string", "enum": ["Kharif", "Rabi", "Horticultural"], "maxLength": 20 },
+        "areaAcres": { "type": "number" },
+        "sumInsuredRs": { "type": "number" },
+        "farmerPremiumRs": { "type": "number" },
+        "status": { "type": "string", "enum": ["prepared"], "maxLength": 16 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "farmerName", "state", "district", "commodityId", "season", "areaAcres", "sumInsuredRs", "farmerPremiumRs", "status", "createdAt", "updatedAt"]
+    },
+    "PriceAlert": {
+      "title": "PriceAlert",
+      "description": "Target price alert configured by a farmer for a specific AP/TS mandi and commodity.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "state": { "type": "string", "enum": ["Andhra Pradesh", "Telangana"], "maxLength": 30 },
+        "district": { "type": "string", "maxLength": 60 },
+        "mandi": { "type": "string", "maxLength": 80 },
+        "commodityId": { "type": "string", "maxLength": 40, "pattern": "^[a-z0-9_]+$" },
+        "direction": { "type": "string", "enum": ["above", "below"], "maxLength": 10 },
+        "targetPriceRsQ": { "type": "number" },
+        "status": { "type": "string", "enum": ["active", "triggered", "dismissed"], "maxLength": 16 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "state", "district", "mandi", "commodityId", "direction", "targetPriceRsQ", "status", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile document owned strictly by {userId}."
+    },
+    "/users/{userId}/marketObservations/{observationId}": {
+      "schema": { "$ref": "#/entities/MarketObservation" },
+      "description": "User-logged manual mandi price observations."
+    },
+    "/users/{userId}/listings/{listingId}": {
+      "schema": { "$ref": "#/entities/ProduceListing" },
+      "description": "Direct-sell produce listings owned by the farmer."
+    },
+    "/users/{userId}/soilReports/{reportId}": {
+      "schema": { "$ref": "#/entities/SoilReport" },
+      "description": "Soil Health Card reports owned by the farmer."
+    },
+    "/users/{userId}/insuranceDrafts/{draftId}": {
+      "schema": { "$ref": "#/entities/InsuranceDraft" },
+      "description": "PMFBY crop insurance preparation drafts (Prepared, NOT submitted)."
+    },
+    "/users/{userId}/alerts/{alertId}": {
+      "schema": { "$ref": "#/entities/PriceAlert" },
+      "description": "Price alerts configured by the user."
+    }
+  }
+}
