@@ -159,15 +159,15 @@ export const GlobalAiChatbot: React.FC<GlobalAiChatbotProps> = ({
     lang === 'te'
       ? [
           'నేటి మార్కెట్ ధర & 15 రోజుల అంచనా సారాంశం చెప్పు',
+          'APMARKFED డేటాలో అత్యధిక కొనుగోలు జిల్లా, పంట & టాప్ RBK లు ఏవి?',
           'ఆంధ్రప్రదేశ్ vs తెలంగాణ ధరల తేడా ఎక్కడ ఎక్కువగా ఉంది?',
           'కోల్డ్ స్టోరేజ్‌లో నిల్వ చేయడం లాభదాయకమా?',
-          'వచ్చే సీజన్‌కు అత్యుత్తమ 3 పంటలు ఏవి?',
         ]
       : [
           'Summarize my active mandi price, 15D forecast & weather risk',
+          'Which AP district & crop lead APMARKFED procurement, and compare Kharif vs Rabi?',
           'Where is the highest AP vs Telangana arbitrage spread right now?',
           'Should I sell today or hold in cold storage until peak month?',
-          'Which 3 crops have the best risk-adjusted 5Y growth here?',
         ];
 
   return (

@@ -1,5 +1,16 @@
 import { AgmarknetOverlayRow, WeatherArchivePoint } from './analyticsEngine';
 import { StateName } from '../data/masterData';
+import type {
+  ProcurementCommoditiesResponse,
+  ProcurementDatasetType,
+  ProcurementDistrictsResponse,
+  ProcurementImportHistoryItem,
+  ProcurementImportResult,
+  ProcurementMandalsResponse,
+  ProcurementOverviewResponse,
+  ProcurementRbksResponse,
+  ProcurementSeasonalResponse,
+} from './procurementTypes';
 
 export interface LiveWeatherResponse {
   district: string;
@@ -693,4 +704,140 @@ export async function fetchLiveServerSecurityEvents(): Promise<LiveServerSecurit
   const data = await res.json();
   return Array.isArray(data.events) ? data.events : [];
 }
+
+// =========================================================================
+// APMARKFED Procurement Intelligence API Client
+// =========================================================================
+
+export async function fetchProcurementOverview(): Promise<ProcurementOverviewResponse> {
+  const res = await fetch('/api/procurement/overview');
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.message || 'Failed to load procurement overview');
+  return data;
+}
+
+export async function fetchProcurementSeasonal(params?: {
+  district?: string;
+  commodity?: string;
+  seasonGroup?: string;
+}): Promise<ProcurementSeasonalResponse> {
+  const sp = new URLSearchParams();
+  if (params?.district) sp.set('district', params.district);
+  if (params?.commodity) sp.set('commodity', params.commodity);
+  if (params?.seasonGroup) sp.set('seasonGroup', params.seasonGroup);
+  const qs = sp.toString() ? `?${sp.toString()}` : '';
+  const res = await fetch(`/api/procurement/seasonal${qs}`);
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.message || 'Failed to load season-wise procurement');
+  return data;
+}
+
+export async function fetchProcurementDistricts(params?: {
+  search?: string;
+  season?: string;
+  commodity?: string;
+}): Promise<ProcurementDistrictsResponse> {
+  const sp = new URLSearchParams();
+  if (params?.search) sp.set('search', params.search);
+  if (params?.season) sp.set('season', params.season);
+  if (params?.commodity) sp.set('commodity', params.commodity);
+  const qs = sp.toString() ? `?${sp.toString()}` : '';
+  const res = await fetch(`/api/procurement/districts${qs}`);
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.message || 'Failed to load district-wise procurement');
+  return data;
+}
+
+export async function fetchProcurementRbks(params?: {
+  district?: string;
+  mandal?: string;
+  season?: string;
+  search?: string;
+  sortBy?: string;
+  sortDir?: 'asc' | 'desc';
+  page?: number;
+  pageSize?: number;
+}): Promise<ProcurementRbksResponse> {
+  const sp = new URLSearchParams();
+  if (params?.district) sp.set('district', params.district);
+  if (params?.mandal) sp.set('mandal', params.mandal);
+  if (params?.season) sp.set('season', params.season);
+  if (params?.search) sp.set('search', params.search);
+  if (params?.sortBy) sp.set('sortBy', params.sortBy);
+  if (params?.sortDir) sp.set('sortDir', params.sortDir);
+  if (params?.page) sp.set('page', String(params.page));
+  if (params?.pageSize) sp.set('pageSize', String(params.pageSize));
+  const qs = sp.toString() ? `?${sp.toString()}` : '';
+  const res = await fetch(`/api/procurement/rbks${qs}`);
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.message || 'Failed to load RBK-wise procurement');
+  return data;
+}
+
+export async function fetchProcurementMandals(params?: {
+  district?: string;
+  season?: string;
+  search?: string;
+}): Promise<ProcurementMandalsResponse> {
+  const sp = new URLSearchParams();
+  if (params?.district) sp.set('district', params.district);
+  if (params?.season) sp.set('season', params.season);
+  if (params?.search) sp.set('search', params.search);
+  const qs = sp.toString() ? `?${sp.toString()}` : '';
+  const res = await fetch(`/api/procurement/mandals${qs}`);
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.message || 'Failed to load mandal-wise procurement');
+  return data;
+}
+
+export async function fetchProcurementCommodities(params?: {
+  district?: string;
+  season?: string;
+}): Promise<ProcurementCommoditiesResponse> {
+  const sp = new URLSearchParams();
+  if (params?.district) sp.set('district', params.district);
+  if (params?.season) sp.set('season', params.season);
+  const qs = sp.toString() ? `?${sp.toString()}` : '';
+  const res = await fetch(`/api/procurement/commodities${qs}`);
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.message || 'Failed to load commodity procurement');
+  return data;
+}
+
+export async function fetchProcurementImportHistory(): Promise<ProcurementImportHistoryItem[]> {
+  const res = await fetch('/api/procurement/import-history');
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.message || 'Failed to load import history');
+  return Array.isArray(data.history) ? data.history : [];
+}
+
+export async function apiImportProcurementCsv(payload: {
+  fileName: string;
+  csvText: string;
+  datasetType?: ProcurementDatasetType | 'auto';
+  mode: 'preview' | 'commit';
+}): Promise<{ status: number; data: ProcurementImportResult & { message?: string } }> {
+  const res = await fetch('/api/procurement/import', {
+    method: 'POST',
+    headers: authHeaders(),
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  return { status: res.status, data };
+}
+
+export function getProcurementReportDownloadUrl(params: {
+  scope: 'seasonal' | 'rbk' | 'districts' | 'mandals' | 'commodities';
+  format: 'csv' | 'xls' | 'json';
+  district?: string;
+  season?: string;
+  commodity?: string;
+}): string {
+  const sp = new URLSearchParams({ scope: params.scope, format: params.format });
+  if (params.district) sp.set('district', params.district);
+  if (params.season) sp.set('season', params.season);
+  if (params.commodity) sp.set('commodity', params.commodity);
+  return `/api/procurement/reports?${sp.toString()}`;
+}
+
 

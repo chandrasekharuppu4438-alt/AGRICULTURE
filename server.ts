@@ -1,10 +1,14 @@
 import 'dotenv/config';
 import crypto from 'crypto';
-import express, { NextFunction, Request, Response } from 'express';
+import express from 'express';
+import type { NextFunction, Request, Response } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
-import { DISTRICTS, StateName } from './src/data/masterData.ts';
+import { DISTRICTS } from './src/data/masterData.ts';
+import type { StateName } from './src/data/masterData.ts';
+import { ProcurementService } from './server/procurementService.ts';
+import type { ProcurementDatasetType } from './src/lib/procurementTypes.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -107,6 +111,9 @@ async function createApp() {
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '8mb' }));
+
+  // APMARKFED Procurement Intelligence Engine (bootstraps & deduplicates official CSVs automatically)
+  const procurementService = new ProcurementService(__dirname);
 
   // Ephemeral server-only HMAC signing key for security handshakes (never hardcoded or exposed)
   const securitySigningKey = crypto.randomBytes(32);
@@ -756,12 +763,15 @@ Structure cleanly with:
           ? 'Respond primarily in natural, clear Telugu (తెలుగు), using ₹/క్వింటాల్ for prices.'
           : 'Respond in clear, structured English using ₹/quintal for prices.';
 
-      const systemInstruction = `You are AgriMarket AI, a bilingual Andhra Pradesh & Telangana agricultural market and agronomy advisor.
+      const systemInstruction = `You are AgriMarket AI, a bilingual Andhra Pradesh & Telangana agricultural market, APMARKFED procurement, and agronomy advisor.
 ${replyLang}
-Ground every answer in the active session's real data below. Clearly distinguish REF 5Y reference baseline from AGMARKNET LIVE and Open-Meteo real weather. Never guarantee future prices.
+Ground every answer in the active session's real data and verified APMARKFED procurement records below. Clearly distinguish REF 5Y reference baseline from AGMARKNET LIVE, Open-Meteo real weather, and APMARKFED Official CSV procurement records. Never add State Season-wise procurement totals and RBK-wise procurement totals together, and never equate APMARKFED procurement quantities with daily mandi arrivals. Never guarantee future prices.
 
 ACTIVE MARKET CONTEXT:
-${JSON.stringify(marketContext || {}, null, 2)}`;
+${JSON.stringify(marketContext || {}, null, 2)}
+
+VERIFIED APMARKFED PROCUREMENT DATA (DEDUPLICATED OFFICIAL CSVs):
+${JSON.stringify(procurementService.buildGeminiProcurementBrief(), null, 2)}`;
 
       const inputPrompt = historyText
         ? `Previous conversation:\n${historyText}\n\nLatest question from user:\n${userMsg}`
@@ -825,12 +835,15 @@ ${JSON.stringify(marketContext || {}, null, 2)}`;
           ? 'Respond in clear, natural Telugu (తెలుగు) using ₹/క్వింటాల్ for mandi quotes and concise bullet points.'
           : 'Respond in crisp, actionable English using ₹/quintal and ₹ Crores/Lakhs where relevant.';
 
-      const systemInstruction = `You are AgriMarket AI Copilot, an interactive agricultural BI & mandi analyst exclusively covering Andhra Pradesh and Telangana (22 districts, 49 yards, 14 commodities).
+      const systemInstruction = `You are AgriMarket AI Copilot, an interactive agricultural BI, mandi & APMARKFED procurement analyst exclusively covering Andhra Pradesh and Telangana (22 districts, 49 yards, 14 commodities, plus APMARKFED 17-district / 1,886-RBK official procurement records).
 ${replyLang}
-Ground every answer in the active session and BI metrics below. Always keep provenance transparent (REF 5Y baseline vs AGMARKNET LIVE vs Open-Meteo real weather) and include concise, data-backed recommendations without guaranteeing future prices.
+Ground every answer in the active session, BI metrics, and verified APMARKFED procurement facts below. Always keep provenance transparent (REF 5Y baseline vs AGMARKNET LIVE vs Open-Meteo real weather vs APMARKFED Official CSV). Never double-count State Season-wise and RBK-wise procurement totals or equate procurement with mandi arrivals, and never guarantee future prices.
 
 LIVE WORKSPACE & BI CONTEXT:
-${JSON.stringify(marketContext || {}, null, 2)}`;
+${JSON.stringify(marketContext || {}, null, 2)}
+
+VERIFIED APMARKFED PROCUREMENT DATA (DEDUPLICATED OFFICIAL CSVs):
+${JSON.stringify(procurementService.buildGeminiProcurementBrief(), null, 2)}`;
 
       const inputPrompt = historyText
         ? `Conversation so far:\n${historyText}\n\nLatest user message:\n${userMsg}`
@@ -1409,8 +1422,11 @@ Ensure sellNowPct + staggerPct equals 100. Keep targetExitPriceRsQ and stopLossF
         model: 'gemini-helium',
         input: `Farmer spoke: "${transcript}"`,
         system_instruction: `You are AgriMarket AI Voice Advisor for Andhra Pradesh & Telangana. ${replyLang}
-Ground your response strictly in this active mandi context:
-${JSON.stringify(marketContext || {}, null, 2)}`,
+Ground your response strictly in this active mandi context and verified APMARKFED procurement summary:
+${JSON.stringify(marketContext || {}, null, 2)}
+
+VERIFIED APMARKFED PROCUREMENT SUMMARY:
+${JSON.stringify(procurementService.buildGeminiProcurementBrief(), null, 2)}`,
         generation_config: { thinking_level: 'low' },
         store: false,
       });
@@ -2173,6 +2189,139 @@ Return a structured SOC triage report.`,
       offer,
       unlockedContact: offer.status === 'accepted' && buyer ? buyer.contactLabel : null,
     });
+  });
+
+  // =========================================================================
+  // APMARKFED Procurement Intelligence REST APIs
+  // =========================================================================
+  app.get('/api/procurement/overview', (_req: Request, res: Response) => {
+    return res.json(procurementService.getOverview());
+  });
+
+  app.get('/api/procurement/seasonal', (req: Request, res: Response) => {
+    const district = typeof req.query.district === 'string' ? req.query.district : undefined;
+    const commodity = typeof req.query.commodity === 'string' ? req.query.commodity : undefined;
+    const seasonGroup = typeof req.query.seasonGroup === 'string' ? req.query.seasonGroup : undefined;
+    return res.json(procurementService.getSeasonal({ district, commodity, seasonGroup }));
+  });
+
+  app.get('/api/procurement/districts', (req: Request, res: Response) => {
+    const search = typeof req.query.search === 'string' ? req.query.search : undefined;
+    const season = typeof req.query.season === 'string' ? req.query.season : undefined;
+    const commodity = typeof req.query.commodity === 'string' ? req.query.commodity : undefined;
+    return res.json(procurementService.getDistricts({ search, season, commodity }));
+  });
+
+  app.get('/api/procurement/rbks', (req: Request, res: Response) => {
+    const district = typeof req.query.district === 'string' ? req.query.district : undefined;
+    const mandal = typeof req.query.mandal === 'string' ? req.query.mandal : undefined;
+    const season = typeof req.query.season === 'string' ? req.query.season : undefined;
+    const search = typeof req.query.search === 'string' ? req.query.search : undefined;
+    const sortBy = typeof req.query.sortBy === 'string' ? req.query.sortBy : undefined;
+    const sortDir = typeof req.query.sortDir === 'string' ? req.query.sortDir : undefined;
+    const page = Number(req.query.page) || 1;
+    const pageSize = Number(req.query.pageSize) || 25;
+    return res.json(
+      procurementService.getRbks({ district, mandal, season, search, sortBy, sortDir, page, pageSize })
+    );
+  });
+
+  app.get('/api/procurement/mandals', (req: Request, res: Response) => {
+    const district = typeof req.query.district === 'string' ? req.query.district : undefined;
+    const season = typeof req.query.season === 'string' ? req.query.season : undefined;
+    const search = typeof req.query.search === 'string' ? req.query.search : undefined;
+    return res.json(procurementService.getMandals({ district, season, search }));
+  });
+
+  app.get('/api/procurement/commodities', (req: Request, res: Response) => {
+    const district = typeof req.query.district === 'string' ? req.query.district : undefined;
+    const season = typeof req.query.season === 'string' ? req.query.season : undefined;
+    return res.json(procurementService.getCommodities({ district, season }));
+  });
+
+  app.get('/api/procurement/reports', (req: Request, res: Response) => {
+    const rawScope = String(req.query.scope || 'seasonal').toLowerCase();
+    const scope = (['seasonal', 'rbk', 'districts', 'mandals', 'commodities'].includes(rawScope)
+      ? rawScope
+      : 'seasonal') as 'seasonal' | 'rbk' | 'districts' | 'mandals' | 'commodities';
+    const rawFormat = String(req.query.format || 'json').toLowerCase();
+    const format = (['json', 'csv', 'xls'].includes(rawFormat) ? rawFormat : 'json') as 'json' | 'csv' | 'xls';
+    const district = typeof req.query.district === 'string' ? req.query.district : undefined;
+    const season = typeof req.query.season === 'string' ? req.query.season : undefined;
+    const commodity = typeof req.query.commodity === 'string' ? req.query.commodity : undefined;
+
+    const exported = procurementService.buildReportExport({ scope, format, district, season, commodity });
+    if (format === 'json') {
+      return res.json(exported.body);
+    }
+    res.setHeader('Content-Type', exported.contentType);
+    res.setHeader('Content-Disposition', `attachment; filename="${exported.fileName}"`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    return res.send(exported.body);
+  });
+
+  app.get('/api/procurement/import-history', (_req: Request, res: Response) => {
+    return res.json({ history: procurementService.getImportHistory() });
+  });
+
+  app.post('/api/procurement/import', requireRole('admin'), (req: RequestWithAuth, res: Response) => {
+    const body = (req.body || {}) as {
+      fileName?: unknown;
+      csvText?: unknown;
+      datasetType?: unknown;
+      mode?: unknown;
+    };
+
+    const fileName = String(body.fileName || '').trim();
+    const csvText = typeof body.csvText === 'string' ? body.csvText : '';
+    const mode = body.mode === 'commit' ? 'commit' : 'preview';
+    const rawType = String(body.datasetType || 'auto').toLowerCase();
+    const requestedDatasetType: ProcurementDatasetType | 'auto' =
+      rawType === 'seasonal' || rawType === 'rbk' ? rawType : 'auto';
+
+    if (!fileName || !csvText.trim()) {
+      return res.status(400).json({ message: 'fileName and non-empty csvText are required.' });
+    }
+
+    const result = procurementService.ingestCsv({
+      fileName,
+      csvText,
+      requestedDatasetType,
+      mode,
+      actorName: req.authUser?.name || 'Admin',
+    });
+
+    if (!result.headerValid) {
+      logSecurityEvent(
+        'UPLOAD',
+        'PROCUREMENT_CSV_HEADER_REJECTED',
+        400,
+        `Rejected procurement CSV "${result.fileName}" (${result.headerError})`
+      );
+      return res.status(400).json(result);
+    }
+
+    if (result.duplicateFileDetected) {
+      logSecurityEvent(
+        'UPLOAD',
+        'PROCUREMENT_DUPLICATE_FILE_SKIPPED',
+        409,
+        `Blocked duplicate procurement CSV "${result.fileName}" (SHA-256 ${result.fileHash.slice(0, 12)})`
+      );
+      return res.status(409).json(result);
+    }
+
+    if (mode === 'commit') {
+      logSecurityEvent(
+        'UPLOAD',
+        'PROCUREMENT_CSV_IMPORTED',
+        201,
+        `Admin "${req.authUser?.name}" imported ${result.validNewCount} ${result.detectedDatasetType} rows from "${result.fileName}" (${result.duplicateRecordCount} dupes skipped, ${result.rejectedCount} rejected)`
+      );
+      return res.status(201).json(result);
+    }
+
+    return res.json(result);
   });
 
   // Dev Vite middleware vs Production static assets

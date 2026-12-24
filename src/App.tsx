@@ -4,6 +4,7 @@ import { AnimatePresence, MotionConfig } from 'motion/react';
 import {
   BarChart3,
   HeartPulse,
+  Landmark,
   LayoutDashboard,
   LogIn,
   LogOut,
@@ -72,6 +73,7 @@ import { SellSection } from './components/SellSection';
 import { WorkspaceRole } from './components/BuyerMarketplacePanel';
 import { BiStudioSection } from './components/BiStudioSection';
 import { SecurityLabSection } from './components/SecurityLabSection';
+import { ProcurementSection } from './components/ProcurementSection';
 import { SecurityLockdownOverlay } from './components/SecurityLockdownOverlay';
 import { QuickCommandModal, QuickCommandTarget } from './components/QuickCommandModal';
 import { GlobalAiChatbot } from './components/GlobalAiChatbot';
@@ -83,7 +85,7 @@ import {
   runBootSecurityAudit,
 } from './lib/cyberDefense';
 
-type MainTab = 'overview' | 'market' | 'bistudio' | 'ailab' | 'health' | 'sell' | 'security';
+type MainTab = 'overview' | 'market' | 'bistudio' | 'ailab' | 'health' | 'sell' | 'procurement' | 'security';
 
 function AgriMarketApp() {
   const [lang, setLang] = useState<Lang>('en');
@@ -444,13 +446,24 @@ function AgriMarketApp() {
     }
   };
 
-  const navItems: { id: MainTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
+  const navItems: {
+    id: MainTab;
+    label: string;
+    mobileLabel?: string;
+    icon: React.ComponentType<{ className?: string }>;
+  }[] = [
     { id: 'overview', label: t(lang, 'navOverview'), icon: LayoutDashboard },
     { id: 'market', label: t(lang, 'navMarket'), icon: BarChart3 },
     { id: 'bistudio', label: t(lang, 'navBiStudio'), icon: PieChart },
     { id: 'ailab', label: t(lang, 'navAiLab'), icon: Sparkles },
     { id: 'health', label: t(lang, 'navHealth'), icon: HeartPulse },
     { id: 'sell', label: t(lang, 'navSell'), icon: ShoppingBag },
+    {
+      id: 'procurement',
+      label: t(lang, 'navProcurement'),
+      mobileLabel: t(lang, 'navProcurementShort'),
+      icon: Landmark,
+    },
     { id: 'security', label: t(lang, 'navSecurity'), icon: Shield },
   ];
 
@@ -995,6 +1008,18 @@ function AgriMarketApp() {
                   />
                 )}
 
+                {activeTab === 'procurement' && (
+                  <ProcurementSection
+                    key="procurement"
+                    lang={lang}
+                    workspaceRole={workspaceRole}
+                    onAskAiPrompt={(prompt) => {
+                      setChatbotQueuedPrompt(prompt);
+                      setChatbotOpen(true);
+                    }}
+                  />
+                )}
+
                 {activeTab === 'security' && (
                   <SecurityLabSection
                     key="security"
@@ -1024,8 +1049,8 @@ function AgriMarketApp() {
           </main>
         </div>
 
-        {/* Mobile Bottom Navigation (7 Tabs, Compact Height) */}
-        <nav className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white border-t border-stone-200 grid grid-cols-7 px-1 py-1.5">
+        {/* Mobile Bottom Navigation (8 Tabs, Compact Scrollable Height) */}
+        <nav className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white border-t border-stone-200 flex items-center overflow-x-auto px-1 py-1.5">
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
@@ -1034,12 +1059,12 @@ function AgriMarketApp() {
                 key={item.id}
                 type="button"
                 onClick={() => setActiveTab(item.id)}
-                className={`flex flex-col items-center justify-center gap-0.5 py-1 rounded-lg text-[10px] font-semibold transition-colors ${
+                className={`flex-1 min-w-[60px] flex flex-col items-center justify-center gap-0.5 py-1 px-1 rounded-lg text-[10px] font-semibold transition-colors ${
                   active ? 'text-[#0F5132]' : 'text-stone-500'
                 }`}
               >
-                <Icon className="w-4 h-4" />
-                <span className="truncate max-w-full">{item.label}</span>
+                <Icon className="w-4 h-4 shrink-0" />
+                <span className="truncate max-w-full">{item.mobileLabel || item.label}</span>
               </button>
             );
           })}

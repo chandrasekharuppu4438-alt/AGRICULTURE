@@ -24,7 +24,7 @@ export interface QuickCommandTarget {
   district?: string;
   mandi?: string;
   commodityId?: string;
-  tab?: 'overview' | 'market' | 'bistudio' | 'ailab' | 'health' | 'sell' | 'security';
+  tab?: 'overview' | 'market' | 'bistudio' | 'ailab' | 'health' | 'sell' | 'procurement' | 'security';
   subMode?: string;
 }
 
@@ -88,6 +88,12 @@ export const QuickCommandModal: React.FC<QuickCommandModalProps> = ({
         title: lang === 'te' ? 'BI స్టూడియో (క్రాస్-ఫిల్టర్ అనలిటిక్స్)' : 'Ultra PowerBI Analytics Studio',
         subtitle: 'Cross-filtering treemap, risk-return bubble matrix & state arbitrage',
         tab: 'bistudio',
+      },
+      {
+        type: 'feature',
+        title: lang === 'te' ? 'APMARKFED సేకరణ & RBK విశ్లేషణ' : 'APMARKFED Procurement Intelligence',
+        subtitle: '17 AP Districts, 287 Mandals, 1,886 RBKs, Kharif vs Rabi & Admin CSV Import',
+        tab: 'procurement',
       },
       {
         type: 'feature',
@@ -159,7 +165,7 @@ export const QuickCommandModal: React.FC<QuickCommandModalProps> = ({
     if (item.subMode === 'arbitrage') return Compass;
     if (item.tab === 'bistudio') return PieChart;
     if (item.tab === 'security') return Shield;
-    if (item.tab === 'sell') return Landmark;
+    if (item.tab === 'sell' || item.tab === 'procurement') return Landmark;
     return Sparkles;
   };
 
