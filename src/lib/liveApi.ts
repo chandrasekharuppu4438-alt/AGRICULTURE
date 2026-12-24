@@ -185,6 +185,54 @@ export async function streamGeminiChat(
   }
 }
 
+export interface LeafScreeningResult {
+  isSupportedLeaf: boolean;
+  category: 'HEALTHY' | 'DISEASE' | 'NUTRIENT_DEFICIENCY' | 'PEST_STRESS' | 'UNCERTAIN' | 'NOT_A_SUPPORTED_LEAF';
+  primaryLabel: string;
+  confidencePct: number;
+  uncertainGateTriggered: boolean;
+  visualObservations: string;
+  soilLinkageCauses: string[];
+  ipmSteps: string[];
+  officerAdvice: string;
+  screenedAt: string;
+}
+
+export interface SoilOcrExtracted {
+  nitrogen: number | null;
+  phosphorus: number | null;
+  potassium: number | null;
+  ph: number | null;
+  ec: number | null;
+  moisture: number | null;
+  organicCarbonPct: number | null;
+  zincPpm: number | null;
+  ironPpm: number | null;
+  sulphurPpm: number | null;
+  testDate: string | null;
+  confidencePct: number;
+  extractionNotes: string;
+}
+
+export interface IotDeviceCredentials {
+  deviceId: string;
+  deviceKey: string;
+  label: string;
+  district: string;
+  createdAt: string;
+}
+
+export interface IotReading {
+  id: string;
+  deviceId: string;
+  district: string;
+  moisture: number;
+  temp: number;
+  humidity: number;
+  ph?: number;
+  at: string;
+}
+
 export async function requestLeafScreening(payload: {
   imageBase64: string;
   mimeType: string;
@@ -193,7 +241,8 @@ export async function requestLeafScreening(payload: {
   state: string;
   lang: 'en' | 'te';
   soilReport: Record<string, unknown> | null;
-}): Promise<string> {
+  iotReading?: Record<string, unknown> | null;
+}): Promise<LeafScreeningResult> {
   const res = await fetch('/api/gemini/leaf-screen', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -201,7 +250,71 @@ export async function requestLeafScreening(payload: {
   });
   const data = await res.json();
   if (!res.ok) throw new Error(data.error || 'Leaf screening failed');
-  return data.analysis;
+  return data.result;
+}
+
+export async function requestSoilCardOcr(payload: {
+  imageBase64: string;
+  mimeType: string;
+  lang: 'en' | 'te';
+}): Promise<{ extracted: SoilOcrExtracted; extractedAt: string }> {
+  const res = await fetch('/api/gemini/soil-ocr', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || 'Soil Health Card OCR failed');
+  return data;
+}
+
+export async function registerIotDevice(label: string, district: string): Promise<IotDeviceCredentials> {
+  const res = await fetch('/api/iot/devices', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ label, district }),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || 'Failed to register ESP32 device');
+  return data;
+}
+
+export async function postIotReading(
+  deviceId: string,
+  deviceKey: string,
+  values: { moisture: number; temp: number; humidity: number; ph?: number }
+): Promise<{ status: number; reading?: IotReading; error?: string }> {
+  const res = await fetch('/api/iot/readings', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-device-id': deviceId,
+      'x-device-key': deviceKey,
+    },
+    body: JSON.stringify(values),
+  });
+  const data = await res.json();
+  return { status: res.status, reading: data.reading, error: data.error };
+}
+
+export async function fetchIotReadings(deviceId?: string): Promise<IotReading[]> {
+  const q = deviceId ? `?deviceId=${encodeURIComponent(deviceId)}` : '';
+  const res = await fetch(`/api/iot/readings${q}`);
+  const data = await res.json();
+  return Array.isArray(data.readings) ? data.readings : [];
+}
+
+export function speakBilingual(text: string, lang: 'en' | 'te'): boolean {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return false;
+  try {
+    const u = new SpeechSynthesisUtterance(text.slice(0, 700));
+    u.lang = lang === 'te' ? 'te-IN' : 'en-IN';
+    window.speechSynthesis.cancel();
+    window.speechSynthesis.speak(u);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export interface WebIntelResponse {
@@ -336,3 +449,248 @@ export function weatherCodeToLabel(code: number, lang: 'en' | 'te'): string {
   if (code <= 82) return lang === 'te' ? 'భారీ వర్షపు జల్లులు' : 'Rain Showers';
   return lang === 'te' ? 'ఉరుములతో వర్షం' : 'Thunderstorm';
 }
+
+// =========================================================================
+// Server-Side Role Auth (In-Memory Bearer Token — NEVER stored in localStorage)
+// & Verified Farmer-to-Industry Marketplace API Client
+// =========================================================================
+export type ApiUserRole = 'farmer' | 'buyer' | 'admin';
+
+export interface ApiAuthUser {
+  id: string;
+  name: string;
+  phone: string;
+  role: ApiUserRole;
+}
+
+export interface ServerBuyerAccount {
+  id: string;
+  ownerUserId: string;
+  companyName: string;
+  licenceOrGst: string;
+  state: StateName;
+  district: string;
+  contactLabel: string;
+  verified: boolean;
+  verifiedAt: string | null;
+  reliabilityScore: number;
+  createdAt: string;
+}
+
+export interface ServerBuyerRequirement {
+  id: string;
+  buyerId: string;
+  commodityId: string;
+  neededQtyQuintals: number;
+  offeredPriceRsQ: number;
+  grade: string;
+  validTill: string;
+  district: string;
+  createdAt: string;
+}
+
+export interface ServerMarketplaceOffer {
+  id: string;
+  listingLabel: string;
+  buyerId: string;
+  buyerCompany: string;
+  offeredPriceRsQ: number;
+  quantityQuintals: number;
+  status: 'pending' | 'accepted' | 'declined';
+  deliveryStatus: string;
+  paymentStatus: string;
+  createdAt: string;
+}
+
+export interface MarketplaceStateResponse {
+  buyers: ServerBuyerAccount[];
+  requirements: ServerBuyerRequirement[];
+  offers: ServerMarketplaceOffer[];
+  auditLogs: string[];
+}
+
+export interface LiveServerSecurityEvent {
+  id: string;
+  at: string;
+  category: 'AUTH' | 'RBAC' | 'MARKETPLACE' | 'IOT' | 'UPLOAD';
+  action: string;
+  httpStatus: number;
+  detail: string;
+}
+
+let inMemoryAuthToken: string | null = null;
+export function setInMemoryAuthToken(token: string | null): void {
+  inMemoryAuthToken = token;
+}
+export function getInMemoryAuthToken(): string | null {
+  return inMemoryAuthToken;
+}
+
+function authHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  return {
+    'Content-Type': 'application/json',
+    ...(inMemoryAuthToken ? { Authorization: `Bearer ${inMemoryAuthToken}` } : {}),
+    ...extra,
+  };
+}
+
+export async function apiRegisterRoleUser(payload: {
+  name: string;
+  phone: string;
+  password: string;
+  role: 'farmer' | 'buyer';
+  consentAccepted: boolean;
+}): Promise<{ user: ApiAuthUser; token: string }> {
+  const res = await fetch('/api/auth/register', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.message || 'Registration failed');
+  setInMemoryAuthToken(data.token);
+  return data;
+}
+
+export async function apiLoginRoleUser(payload: {
+  phone: string;
+  password: string;
+}): Promise<{ user: ApiAuthUser; token: string }> {
+  const res = await fetch('/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.message || 'Login failed');
+  setInMemoryAuthToken(data.token);
+  return data;
+}
+
+export async function apiGetAdminStatus(): Promise<{ adminConfigured: boolean; viaEnv: boolean }> {
+  const res = await fetch('/api/auth/admin/status');
+  return res.json();
+}
+
+export async function apiClaimAdmin(payload: {
+  name: string;
+  passcode: string;
+}): Promise<{ user: ApiAuthUser; token: string }> {
+  const res = await fetch('/api/auth/admin/claim', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.message || 'Admin claim failed');
+  setInMemoryAuthToken(data.token);
+  return data;
+}
+
+export async function apiLoginAdmin(passcode: string): Promise<{ user: ApiAuthUser; token: string }> {
+  const res = await fetch('/api/auth/admin/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ passcode }),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.message || 'Admin login failed');
+  setInMemoryAuthToken(data.token);
+  return data;
+}
+
+export async function apiLogoutRoleUser(): Promise<void> {
+  if (inMemoryAuthToken) {
+    await fetch('/api/auth/logout', { method: 'POST', headers: authHeaders() }).catch(() => {});
+  }
+  setInMemoryAuthToken(null);
+}
+
+export async function fetchMarketplaceState(): Promise<MarketplaceStateResponse> {
+  const res = await fetch('/api/marketplace/state', { headers: authHeaders() });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.message || 'Failed to load marketplace');
+  return data;
+}
+
+export async function apiRegisterBuyerCompany(payload: {
+  companyName: string;
+  licenceOrGst: string;
+  state: StateName;
+  district: string;
+  contactLabel: string;
+}): Promise<ServerBuyerAccount> {
+  const res = await fetch('/api/marketplace/buyers', {
+    method: 'POST',
+    headers: authHeaders(),
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.message || 'Buyer company registration failed');
+  return data.buyer;
+}
+
+export async function apiAdminVerifyBuyer(buyerId: string, approve: boolean): Promise<void> {
+  const res = await fetch(`/api/marketplace/admin/buyers/${encodeURIComponent(buyerId)}/verify`, {
+    method: 'PATCH',
+    headers: authHeaders(),
+    body: JSON.stringify({ approve }),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.message || 'Admin verification failed');
+}
+
+export async function apiPostBuyerRequirement(payload: {
+  buyerId: string;
+  commodityId: string;
+  neededQtyQuintals: number;
+  offeredPriceRsQ: number;
+  grade: string;
+  validTill: string;
+}): Promise<ServerBuyerRequirement> {
+  const res = await fetch('/api/marketplace/requirements', {
+    method: 'POST',
+    headers: authHeaders(),
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.message || 'Failed to post requirement');
+  return data.requirement;
+}
+
+export async function apiCreateMarketplaceOffer(payload: {
+  buyerId: string;
+  listingLabel: string;
+  offeredPriceRsQ: number;
+  quantityQuintals: number;
+}): Promise<ServerMarketplaceOffer> {
+  const res = await fetch('/api/marketplace/offers', {
+    method: 'POST',
+    headers: authHeaders(),
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.message || 'Failed to create offer');
+  return data.offer;
+}
+
+export async function apiUpdateMarketplaceOffer(
+  offerId: string,
+  payload: { status?: 'accepted' | 'declined'; deliveryStatus?: string; paymentStatus?: string }
+): Promise<{ offer: ServerMarketplaceOffer; unlockedContact: string | null }> {
+  const res = await fetch(`/api/marketplace/offers/${encodeURIComponent(offerId)}`, {
+    method: 'PATCH',
+    headers: authHeaders(),
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.message || 'Failed to update offer');
+  return data;
+}
+
+export async function fetchLiveServerSecurityEvents(): Promise<LiveServerSecurityEvent[]> {
+  const res = await fetch('/api/security/events');
+  const data = await res.json();
+  return Array.isArray(data.events) ? data.events : [];
+}
+

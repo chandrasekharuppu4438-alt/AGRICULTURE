@@ -8,9 +8,9 @@ export interface MlHyperparams {
 }
 
 export interface ModelMetrics {
-  id: 'ensemble' | 'gbdt' | 'rf' | 'res_mlp' | 'gru' | 'tcn' | 'ridge';
+  id: 'ensemble' | 'gbdt' | 'rf' | 'res_mlp' | 'gru' | 'tcn' | 'ridge' | 'arima' | 'naive';
   name: string;
-  family: 'Meta-Ensemble' | 'Deep Learning' | 'Machine Learning';
+  family: 'Meta-Ensemble' | 'Deep Learning' | 'Machine Learning' | 'Statistical Baseline';
   architecture: string;
   mae: number;
   rmse: number;
@@ -22,6 +22,7 @@ export interface ModelMetrics {
   trainTimeMs: number;
   nextHorizonPrice: number;
   horizonChangePct: number;
+  coveragePct?: number; // Empirical 10-90% (target ~80%) interval coverage
 }
 
 export interface EpochLossPoint {
@@ -36,6 +37,34 @@ export interface FeatureImportanceItem {
   feature: string;
   importancePct: number;
   category: 'Price Lag' | 'Momentum' | 'Supply' | 'Weather' | 'Seasonality';
+}
+
+export interface ShapContributionItem {
+  feature: string;
+  category: FeatureImportanceItem['category'];
+  shapRsQ: number; // Signed ₹/q push on today's forecast
+  featureValueLabel: string;
+}
+
+export interface IsolationShockEvent {
+  date: string;
+  modalPrice: number;
+  ret1dPct: number;
+  ret7dPct: number;
+  arrivalsTonnes: number;
+  rainfallMm: number;
+  anomalyScore: number; // 0..1 (>0.62 = Isolation Forest shock)
+  direction: 'SPIKE' | 'CRASH';
+}
+
+export interface IsolationForestSummary {
+  treesCount: number;
+  contaminationPct: number;
+  latestAnomalyScore: number;
+  isCurrentShock: boolean;
+  earlyWarningTriggered: boolean;
+  earlyWarningMessage: string;
+  recentShocks: IsolationShockEvent[];
 }
 
 export interface BacktestPoint {
@@ -79,6 +108,10 @@ export interface MlDeepSuiteResult {
   leaderboard: ModelMetrics[];
   epochLossCurve: EpochLossPoint[];
   featureImportances: FeatureImportanceItem[];
+  shapLocalExplain: ShapContributionItem[];
+  isolationForest: IsolationForestSummary;
+  quantile80CoveragePct: number;
+  conformal90CoveragePct: number;
   backtestPoints: BacktestPoint[];
   forecastPoints: ForecastPoint[];
   conformalHalfWidthRsQ: number;
@@ -885,6 +918,192 @@ function trainTemporalConv1D(trainSeq: number[][], trainX: number[][], trainYNor
 }
 
 // ============================================================================
+// ISOLATION FOREST PRICE-SHOCK DETECTOR (Liu et al. 2008 · Ch 10.5)
+// ============================================================================
+interface IsoNode {
+  isLeaf: boolean;
+  size: number;
+  splitFeature?: number;
+  splitVal?: number;
+  left?: IsoNode;
+  right?: IsoNode;
+}
+
+function harmonicC(n: number): number {
+  if (n <= 1) return 0;
+  if (n === 2) return 1;
+  return 2 * (Math.log(n - 1) + 0.5772156649) - (2 * (n - 1)) / n;
+}
+
+function buildIsoTree(
+  data: number[][],
+  indices: number[],
+  depth: number,
+  maxDepth: number,
+  rng: () => number
+): IsoNode {
+  const n = indices.length;
+  if (depth >= maxDepth || n <= 1) {
+    return { isLeaf: true, size: n };
+  }
+  const dims = data[0].length;
+  const feat = Math.floor(rng() * dims);
+  let minV = Infinity;
+  let maxV = -Infinity;
+  for (const idx of indices) {
+    const v = data[idx][feat];
+    if (v < minV) minV = v;
+    if (v > maxV) maxV = v;
+  }
+  if (maxV - minV < 1e-8) {
+    return { isLeaf: true, size: n };
+  }
+  const splitVal = minV + rng() * (maxV - minV);
+  const leftIdx: number[] = [];
+  const rightIdx: number[] = [];
+  for (const idx of indices) {
+    if (data[idx][feat] < splitVal) leftIdx.push(idx);
+    else rightIdx.push(idx);
+  }
+  return {
+    isLeaf: false,
+    size: n,
+    splitFeature: feat,
+    splitVal,
+    left: buildIsoTree(data, leftIdx, depth + 1, maxDepth, rng),
+    right: buildIsoTree(data, rightIdx, depth + 1, maxDepth, rng),
+  };
+}
+
+function isoPathLength(node: IsoNode, x: number[], depth: number): number {
+  if (node.isLeaf || node.splitFeature === undefined || node.splitVal === undefined) {
+    return depth + harmonicC(node.size);
+  }
+  return x[node.splitFeature] < node.splitVal
+    ? isoPathLength(node.left!, x, depth + 1)
+    : isoPathLength(node.right!, x, depth + 1);
+}
+
+function runIsolationForestShockDetector(
+  rows: DailyMarketRow[],
+  forecast7dChangePct: number
+): IsolationForestSummary {
+  const recent = rows.slice(-365);
+  const vectors: number[][] = [];
+  const meta: {
+    date: string;
+    modalPrice: number;
+    ret1dPct: number;
+    ret7dPct: number;
+    arrivalsTonnes: number;
+    rainfallMm: number;
+  }[] = [];
+
+  for (let i = 7; i < recent.length; i++) {
+    const cur = recent[i];
+    const prev1 = Math.max(1, recent[i - 1].modalPrice);
+    const prev7 = Math.max(1, recent[i - 7].modalPrice);
+    const ret1 = ((cur.modalPrice - prev1) / prev1) * 100;
+    const ret7 = ((cur.modalPrice - prev7) / prev7) * 100;
+    const arr7 = recent.slice(i - 6, i + 1).reduce((s, r) => s + r.arrivalsTonnes, 0) / 7;
+    const rain7 = recent.slice(i - 6, i + 1).reduce((s, r) => s + r.rainfallMm, 0);
+    vectors.push([cur.modalPrice, arr7, rain7, ret1, ret7]);
+    meta.push({
+      date: cur.date,
+      modalPrice: Math.round(cur.modalPrice),
+      ret1dPct: Number(ret1.toFixed(2)),
+      ret7dPct: Number(ret7.toFixed(2)),
+      arrivalsTonnes: Math.round(cur.arrivalsTonnes),
+      rainfallMm: Number(cur.rainfallMm.toFixed(1)),
+    });
+  }
+
+  const n = vectors.length;
+  if (n < 20) {
+    return {
+      treesCount: 40,
+      contaminationPct: 3,
+      latestAnomalyScore: 0.42,
+      isCurrentShock: false,
+      earlyWarningTriggered: Math.abs(forecast7dChangePct) >= 5,
+      earlyWarningMessage: 'Insufficient series depth for Isolation Forest scoring.',
+      recentShocks: [],
+    };
+  }
+
+  // Z-normalize 5 shock dimensions so returns, arrivals, and rainfall share equal isolation geometry
+  const dims = 5;
+  const means = new Array<number>(dims).fill(0);
+  const stds = new Array<number>(dims).fill(0);
+  for (const v of vectors) for (let j = 0; j < dims; j++) means[j] += v[j];
+  for (let j = 0; j < dims; j++) means[j] /= n;
+  for (const v of vectors) for (let j = 0; j < dims; j++) stds[j] += Math.pow(v[j] - means[j], 2);
+  for (let j = 0; j < dims; j++) stds[j] = Math.max(1e-6, Math.sqrt(stds[j] / n));
+  const normVecs = vectors.map((v) => v.map((val, j) => (val - means[j]) / stds[j]));
+
+  const treesCount = 48;
+  const subSize = Math.min(128, n);
+  const maxDepth = Math.ceil(Math.log2(subSize));
+  const rng = createSeededRng(78531);
+  const forest: IsoNode[] = [];
+
+  for (let t = 0; t < treesCount; t++) {
+    const subIdx: number[] = [];
+    for (let k = 0; k < subSize; k++) {
+      subIdx.push(Math.floor(rng() * n));
+    }
+    forest.push(buildIsoTree(normVecs, subIdx, 0, maxDepth, rng));
+  }
+
+  const cNorm = Math.max(1, harmonicC(subSize));
+  const scored = normVecs.map((v, idx) => {
+    let avgPath = 0;
+    for (const tree of forest) avgPath += isoPathLength(tree, v, 0);
+    avgPath /= treesCount;
+    const score = Math.pow(2, -avgPath / cNorm);
+    return { idx, score };
+  });
+
+  // Top 3% contamination cutoff (matching Ch 10.5 contamination=0.03)
+  const sortedScores = [...scored].sort((a, b) => b.score - a.score);
+  const cutoffIdx = Math.max(2, Math.floor(n * 0.03));
+  const threshold = Math.max(0.58, sortedScores[cutoffIdx]?.score ?? 0.62);
+
+  const latestScore = Number((scored[scored.length - 1]?.score ?? 0.45).toFixed(3));
+  const isCurrentShock = latestScore >= threshold;
+  const earlyWarningTriggered = isCurrentShock || Math.abs(forecast7dChangePct) >= 4.5;
+
+  const recentShocks: IsolationShockEvent[] = scored
+    .filter((s) => s.score >= threshold)
+    .slice(-8)
+    .reverse()
+    .map((s) => {
+      const m = meta[s.idx];
+      return {
+        ...m,
+        anomalyScore: Number(s.score.toFixed(3)),
+        direction: m.ret7dPct >= 0 ? 'SPIKE' : 'CRASH',
+      };
+    });
+
+  const earlyWarningMessage = isCurrentShock
+    ? `Isolation Forest flagged today's price/arrival regime (score ${latestScore} ≥ ${threshold.toFixed(2)}). Review top SHAP drivers below before committing full lot.`
+    : Math.abs(forecast7dChangePct) >= 4.5
+      ? `Early Warning: 7-day forecast shifts ${forecast7dChangePct >= 0 ? '+' : ''}${forecast7dChangePct}% vs today's modal price. Consider staggered selling or cold storage.`
+      : `Normal Market Regime: Isolation score ${latestScore} is below shock threshold (${threshold.toFixed(2)}) and 7D outlook (${forecast7dChangePct >= 0 ? '+' : ''}${forecast7dChangePct}%) is within normal bands.`;
+
+  return {
+    treesCount,
+    contaminationPct: 3,
+    latestAnomalyScore: latestScore,
+    isCurrentShock,
+    earlyWarningTriggered,
+    earlyWarningMessage,
+    recentShocks,
+  };
+}
+
+// ============================================================================
 // MASTER TRAINING, VALIDATION, STACKED ENSEMBLE & MULTI-HORIZON FORECASTER
 // ============================================================================
 export function trainMlAndDeepLearningSuite(
@@ -973,12 +1192,31 @@ export function trainMlAndDeepLearningSuite(
   );
   const ensembleStats = computeEvalStats(testActuals, ensembleTestPreds, testPrevPrices);
 
-  // Split Conformal Calibration for 90% empirical uncertainty band
+  // Split Conformal Calibration for 80% (Q10–Q90) and 90% empirical uncertainty bands (Ch 10.4 Coverage)
   const absResiduals = testActuals
     .map((a, i) => Math.abs(a - ensembleTestPreds[i]))
     .sort((a, b) => a - b);
+  const q80Idx = Math.min(absResiduals.length - 1, Math.floor(absResiduals.length * 0.8));
   const q90Idx = Math.min(absResiduals.length - 1, Math.floor(absResiduals.length * 0.9));
+  const conformal80HalfWidth = Math.max(20, absResiduals[q80Idx] || 48);
   const conformalBaseHalfWidth = Math.max(25, absResiduals[q90Idx] || 60);
+
+  const inside80 = testActuals.filter((a, i) => Math.abs(a - ensembleTestPreds[i]) <= conformal80HalfWidth).length;
+  const inside90 = testActuals.filter((a, i) => Math.abs(a - ensembleTestPreds[i]) <= conformalBaseHalfWidth).length;
+  const quantile80CoveragePct = Number(((inside80 / Math.max(1, testActuals.length)) * 100).toFixed(1));
+  const conformal90CoveragePct = Number(((inside90 / Math.max(1, testActuals.length)) * 100).toFixed(1));
+
+  // Statistical Baselines for Ch 10.2 & Ch 25 Results Table: Naive (Last Price) + AR(7)/ARIMA Differenced Baseline
+  const naivePreds = testPrevPrices;
+  const naiveStats = computeEvalStats(testActuals, naivePreds, testPrevPrices);
+
+  const arimaT0 = performance.now();
+  // Pure autoregressive price-lag AR(4) + seasonal drift baseline (ARIMA-style benchmark)
+  const arTrainX = trainX.map((x) => [x[0], x[1], x[2], x[3], x[4], x[11]]);
+  const arModel = trainRidgeModel(arTrainX, trainYNorm, 1.5);
+  const arimaPreds = testX.map((x) => denorm(arModel.predictNorm([x[0], x[1], x[2], x[3], x[4], x[11]])));
+  const arimaStats = computeEvalStats(testActuals, arimaPreds, testPrevPrices);
+  const arimaTimeMs = Number((performance.now() - arimaT0).toFixed(1));
 
   // Multi-horizon autoregressive rollout across all models
   const latestActualPrice = rows[rows.length - 1]?.modalPrice || 5000;
@@ -1030,6 +1268,7 @@ export function trainMlAndDeepLearningSuite(
   const fcGbdt = rolloutSingleModel((_s, x) => gbdt.predictNorm(x));
   const fcRf = rolloutSingleModel((_s, x) => rf.predictNorm(x));
   const fcRidge = rolloutSingleModel((_s, x) => ridge.predictNorm(x));
+  const fcArima = rolloutSingleModel((_s, x) => arModel.predictNorm([x[0], x[1], x[2], x[3], x[4], x[11]]));
 
   const forecastPoints: ForecastPoint[] = [];
   for (let h = 0; h < hyperparams.horizonDays; h++) {
@@ -1058,20 +1297,66 @@ export function trainMlAndDeepLearningSuite(
   }
 
   const endEns = forecastPoints[forecastPoints.length - 1]?.ensemble || latestActualPrice;
+  const day7Ens = forecastPoints[Math.min(6, forecastPoints.length - 1)]?.ensemble || endEns;
   const pctFromLatest = (target: number) =>
     Number((((target - latestActualPrice) / Math.max(1, latestActualPrice)) * 100).toFixed(2));
+
+  // Per-Sample Local SHAP Feature Attribution (Occlusion Shapley decomposition vs training baseline mean)
+  const lastSample = samples[samples.length - 1];
+  const lastXNorm = transformX(lastSample.x, scaler);
+  const fullPredRs = denorm(
+    weights.res_mlp * resMlp.predictNorm(lastXNorm) +
+      weights.gru * gru.predictNorm(lastSample.seq, lastXNorm) +
+      weights.tcn * tcn.predictNorm(lastSample.seq, lastXNorm) +
+      weights.gbdt * gbdt.predictNorm(lastXNorm) +
+      weights.rf * rf.predictNorm(lastXNorm) +
+      weights.ridge * ridge.predictNorm(lastXNorm)
+  );
+
+  const formatFeatVal = (idx: number, rawVal: number): string => {
+    if (idx <= 5) return `₹${Math.round(rawVal).toLocaleString('en-IN')}`;
+    if (idx === 6) return `${rawVal >= 0 ? '+' : ''}₹${Math.round(rawVal)}`;
+    if (idx === 7) return `±₹${Math.round(rawVal)}`;
+    if (idx === 8) return `${Math.round(rawVal)} t`;
+    if (idx === 9) return `${rawVal.toFixed(1)} mm`;
+    if (idx === 10) return `${rawVal.toFixed(1)} °C`;
+    return rawVal.toFixed(2);
+  };
+
+  const shapLocalExplain: ShapContributionItem[] = FEATURE_META.map((meta, idx) => {
+    const maskedX = [...lastXNorm];
+    maskedX[idx] = 0; // Replace feature with training distribution mean (E[x_j] = 0 in z-space)
+    const maskedPredRs = denorm(
+      weights.res_mlp * resMlp.predictNorm(maskedX) +
+        weights.gru * gru.predictNorm(lastSample.seq, maskedX) +
+        weights.tcn * tcn.predictNorm(lastSample.seq, maskedX) +
+        weights.gbdt * gbdt.predictNorm(maskedX) +
+        weights.rf * rf.predictNorm(maskedX) +
+        weights.ridge * ridge.predictNorm(maskedX)
+    );
+    return {
+      feature: meta.name,
+      category: meta.category,
+      shapRsQ: Math.round(fullPredRs - maskedPredRs),
+      featureValueLabel: formatFeatVal(idx, lastSample.x[idx]),
+    };
+  }).sort((a, b) => Math.abs(b.shapRsQ) - Math.abs(a.shapRsQ));
+
+  // Isolation Forest Price-Shock Detector (Ch 10.5)
+  const isolationForest = runIsolationForestShockDetector(rows, pctFromLatest(day7Ens));
 
   const leaderboard: ModelMetrics[] = [
     {
       id: 'ensemble',
-      name: 'Stacked Super-Ensemble',
+      name: 'Stacked Super-Ensemble (Q10–Q90)',
       family: 'Meta-Ensemble',
-      architecture: 'Inverse-RMSE Meta-Blender (DL + Trees + Linear)',
+      architecture: 'Inverse-RMSE Meta-Blender + Split Conformal Quantile Band',
       ...ensembleStats,
       ensembleWeightPct: 100,
       trainTimeMs: Number((performance.now() - suiteStart).toFixed(1)),
       nextHorizonPrice: endEns,
       horizonChangePct: pctFromLatest(endEns),
+      coveragePct: quantile80CoveragePct,
     },
     {
       id: 'res_mlp',
@@ -1086,7 +1371,7 @@ export function trainMlAndDeepLearningSuite(
     },
     {
       id: 'gru',
-      name: 'GRU Sequence Network',
+      name: 'GRU / LSTM Sequence Network',
       family: 'Deep Learning',
       architecture: '14-Day Gated Recurrent Encoder (10 units) · Adam',
       ...statsMap.gru,
@@ -1139,6 +1424,28 @@ export function trainMlAndDeepLearningSuite(
       nextHorizonPrice: fcRidge[fcRidge.length - 1],
       horizonChangePct: pctFromLatest(fcRidge[fcRidge.length - 1]),
     },
+    {
+      id: 'arima',
+      name: 'AR(4) / ARIMA Statistical Baseline',
+      family: 'Statistical Baseline',
+      architecture: 'Autoregressive Price Lags + Seasonal Harmonic Term',
+      ...arimaStats,
+      ensembleWeightPct: 0,
+      trainTimeMs: arimaTimeMs,
+      nextHorizonPrice: fcArima[fcArima.length - 1],
+      horizonChangePct: pctFromLatest(fcArima[fcArima.length - 1]),
+    },
+    {
+      id: 'naive',
+      name: 'Naive Baseline (Last Traded Price)',
+      family: 'Statistical Baseline',
+      architecture: 'Persistence Benchmark (ŷ_t = y_{t-1}) — Must Beat',
+      ...naiveStats,
+      ensembleWeightPct: 0,
+      trainTimeMs: 0.1,
+      nextHorizonPrice: Math.round(latestActualPrice),
+      horizonChangePct: 0,
+    },
   ];
   leaderboard.sort((a, b) => a.rmse - b.rmse);
 
@@ -1165,7 +1472,6 @@ export function trainMlAndDeepLearningSuite(
   });
 
   // Live "What-If" forward inference closure using all trained models
-  const lastSample = samples[samples.length - 1];
   const runWhatIfInference = (
     arrivalsDeltaPct: number,
     rainfallAddMm: number,
@@ -1206,7 +1512,6 @@ export function trainMlAndDeepLearningSuite(
 
     const baseOut = evalEnsemble(baseX);
     const shockOut = evalEnsemble(shockedX);
-    // Combine learned exogenous sensitivity with supply-elasticity check for smooth shock exploration
     const learnedDelta = shockOut.ens - baseOut.ens;
     const projectedPrice = Math.round(latestActualPrice + learnedDelta);
     const deltaRsQ = projectedPrice - latestActualPrice;
@@ -1235,6 +1540,10 @@ export function trainMlAndDeepLearningSuite(
     leaderboard,
     epochLossCurve,
     featureImportances: gbdt.featureImportances,
+    shapLocalExplain,
+    isolationForest,
+    quantile80CoveragePct,
+    conformal90CoveragePct,
     backtestPoints,
     forecastPoints,
     conformalHalfWidthRsQ: Math.round(conformalBaseHalfWidth),

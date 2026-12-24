@@ -507,6 +507,148 @@ export const MlDeepLabPanel: React.FC<MlDeepLabPanelProps> = ({
             </div>
           </div>
 
+          {/* Isolation Forest Price-Shock Alerts + Local SHAP Explanation (Ch 10.5) */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+            <div className="lg:col-span-6 bg-white border border-stone-200 rounded-2xl p-5 space-y-3.5">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold font-display text-stone-900">
+                    {lang === 'te'
+                      ? 'ఐసోలేషన్ ఫారెస్ట్ ధర-షాక్ గుర్తింపు (48 చెట్లు)'
+                      : 'Isolation Forest Price-Shock & Early Warning (48 Trees)'}
+                  </h3>
+                  <p className="text-[11px] text-stone-500">
+                    Unsupervised anomaly scoring across price, 7D arrivals, 7D rainfall, and 1D/7D returns (3% contamination)
+                  </p>
+                </div>
+                <span
+                  className={`px-2 py-0.5 rounded font-mono text-[11px] font-bold shrink-0 ${
+                    result.isolationForest.earlyWarningTriggered
+                      ? 'bg-rose-50 text-rose-800 border border-rose-200'
+                      : 'bg-emerald-50 text-[#0F5132] border border-emerald-200'
+                  }`}
+                >
+                  Score {result.isolationForest.latestAnomalyScore}
+                </span>
+              </div>
+
+              <div
+                className={`p-3 rounded-xl border text-xs leading-relaxed ${
+                  result.isolationForest.earlyWarningTriggered
+                    ? 'bg-amber-50 border-amber-300 text-amber-950'
+                    : 'bg-[#F6F8F6] border-stone-200 text-stone-700'
+                }`}
+              >
+                {result.isolationForest.earlyWarningMessage}
+              </div>
+
+              <div className="grid grid-cols-2 gap-3 text-xs font-mono tabular-nums">
+                <div className="p-2.5 rounded-lg bg-[#F6F8F6] border border-stone-200/80">
+                  <div className="font-sans text-[10px] text-stone-500">Q10–Q90 Interval Coverage</div>
+                  <div className="text-base font-bold text-[#0F5132]">{result.quantile80CoveragePct}%</div>
+                  <div className="font-sans text-[10px] text-stone-500">Target ≈ 80% empirical</div>
+                </div>
+                <div className="p-2.5 rounded-lg bg-[#F6F8F6] border border-stone-200/80">
+                  <div className="font-sans text-[10px] text-stone-500">90% Conformal Coverage</div>
+                  <div className="text-base font-bold text-stone-900">{result.conformal90CoveragePct}%</div>
+                  <div className="font-sans text-[10px] text-stone-500">±₹{result.conformalHalfWidthRsQ}/q half-width</div>
+                </div>
+              </div>
+
+              {result.isolationForest.recentShocks.length > 0 && (
+                <div className="overflow-x-auto border border-stone-200 rounded-xl">
+                  <table className="w-full text-left border-collapse text-[11px]">
+                    <thead className="bg-stone-50 text-stone-500 border-b border-stone-200">
+                      <tr>
+                        <th className="py-1.5 px-2.5">Date</th>
+                        <th className="py-1.5 px-2.5 text-right">Price</th>
+                        <th className="py-1.5 px-2.5 text-right">7D Move</th>
+                        <th className="py-1.5 px-2.5 text-right">Iso Score</th>
+                        <th className="py-1.5 px-2.5 text-right">Type</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-stone-100 font-mono tabular-nums">
+                      {result.isolationForest.recentShocks.slice(0, 5).map((ev) => (
+                        <tr key={ev.date}>
+                          <td className="py-1.5 px-2.5 text-stone-700">{ev.date}</td>
+                          <td className="py-1.5 px-2.5 text-right font-semibold">₹{ev.modalPrice.toLocaleString('en-IN')}</td>
+                          <td
+                            className={`py-1.5 px-2.5 text-right font-semibold ${
+                              ev.ret7dPct >= 0 ? 'text-emerald-800' : 'text-rose-700'
+                            }`}
+                          >
+                            {ev.ret7dPct >= 0 ? '+' : ''}
+                            {ev.ret7dPct}%
+                          </td>
+                          <td className="py-1.5 px-2.5 text-right text-stone-700">{ev.anomalyScore}</td>
+                          <td className="py-1.5 px-2.5 text-right font-bold text-amber-800">{ev.direction}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+
+            {/* Per-Sample SHAP Feature Contribution Waterfall */}
+            <div className="lg:col-span-6 bg-white border border-stone-200 rounded-2xl p-5 space-y-3.5">
+              <div>
+                <h3 className="text-sm font-bold font-display text-stone-900">
+                  {lang === 'te'
+                    ? 'SHAP ఫీచర్ వివరణ (నేటి అంచనాపై ₹/క్వింటాల్ ప్రభావం)'
+                    : 'Local SHAP Explainability — Top Inputs Driving Today’s Forecast'}
+                </h3>
+                <p className="text-[11px] text-stone-500">
+                  Shows how each input pushed the Stacked Ensemble forecast above (+) or below (−) the training baseline. SHAP explains model inputs, not causal proof.
+                </p>
+              </div>
+
+              <div className="space-y-2">
+                {result.shapLocalExplain.slice(0, 7).map((item) => {
+                  const maxAbs = Math.max(
+                    1,
+                    ...result.shapLocalExplain.slice(0, 7).map((x) => Math.abs(x.shapRsQ))
+                  );
+                  const widthPct = Math.min(100, Math.round((Math.abs(item.shapRsQ) / maxAbs) * 100));
+                  const positive = item.shapRsQ >= 0;
+                  return (
+                    <div key={item.feature} className="space-y-1 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-stone-800 font-medium truncate">
+                          {item.feature}{' '}
+                          <span className="font-mono text-[10px] text-stone-500">({item.featureValueLabel})</span>
+                        </span>
+                        <span
+                          className={`font-mono font-bold tabular-nums shrink-0 ${
+                            positive ? 'text-[#0F5132]' : 'text-rose-700'
+                          }`}
+                        >
+                          {positive ? '+' : ''}₹{item.shapRsQ}/q
+                        </span>
+                      </div>
+                      <div className="h-2 rounded-full bg-stone-100 overflow-hidden">
+                        <div
+                          className={`h-full rounded-full ${positive ? 'bg-[#0F5132]' : 'bg-rose-600'}`}
+                          style={{ width: `${Math.max(4, widthPct)}%` }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="pt-2 border-t border-stone-100 text-[11px] text-stone-500">
+                Top 3 drivers:{' '}
+                <strong className="text-stone-800">
+                  {result.shapLocalExplain
+                    .slice(0, 3)
+                    .map((s) => `${s.feature} (${s.shapRsQ >= 0 ? '+' : ''}₹${s.shapRsQ})`)
+                    .join(' · ')}
+                </strong>
+              </div>
+            </div>
+          </div>
+
           {/* Interactive Real-Time "What-If" Deep Inference Simulator */}
           {whatIfOutput && (
             <div className="bg-white border border-stone-200 rounded-2xl p-5 space-y-4">

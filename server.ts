@@ -861,7 +861,8 @@ ${JSON.stringify(marketContext || {}, null, 2)}`;
     }
   });
 
-  // 7. Gemini Multimodal Leaf Photo Screening + Soil Health Card Context
+  // 7. Gemini Multimodal Leaf Photo Screening + Soil Health Card + IoT Context
+  // Enforces Ch 11.3 safety: structured confidencePct, <70% "uncertain" gate, and "not_a_supported_leaf" rejection class
   app.post('/api/gemini/leaf-screen', async (req: Request, res: Response) => {
     const ai = getGeminiClient();
     if (!ai) {
@@ -869,7 +870,7 @@ ${JSON.stringify(marketContext || {}, null, 2)}`;
     }
 
     try {
-      const { imageBase64, mimeType, cropName, district, state, lang, soilReport } = req.body as {
+      const { imageBase64, mimeType, cropName, district, state, lang, soilReport, iotReading } = req.body as {
         imageBase64?: string;
         mimeType?: string;
         cropName?: string;
@@ -877,10 +878,11 @@ ${JSON.stringify(marketContext || {}, null, 2)}`;
         state?: string;
         lang?: string;
         soilReport?: Record<string, unknown> | null;
+        iotReading?: Record<string, unknown> | null;
       };
 
       if (!imageBase64 || !mimeType || !ALLOWED_IMAGE_MIMES.has(mimeType)) {
-        return res.status(400).json({ error: 'Please upload a valid JPEG, PNG, or WebP leaf photo.' });
+        return res.status(400).json({ error: 'Rejected: Please upload a valid JPEG, PNG, or WebP leaf photo (PDFs/documents are not accepted).' });
       }
       if (imageBase64.length > 7_000_000) {
         return res.status(400).json({ error: 'Image is too large. Please keep uploads under 5 MB.' });
@@ -888,18 +890,18 @@ ${JSON.stringify(marketContext || {}, null, 2)}`;
 
       const langInstruction =
         lang === 'te'
-          ? 'Write the entire screening report in clear Telugu (తెలుగు).'
-          : 'Write the screening report in clear, structured English.';
+          ? 'Write all human-readable narrative fields (primaryLabel, visualObservations, soilLinkageCauses, ipmSteps, officerAdvice) in clear natural Telugu (తెలుగు).'
+          : 'Write all human-readable narrative fields in crisp, farmer-friendly English.';
 
       const textPrompt = `${langInstruction}
-Perform a visual leaf health screening for ${String(cropName || 'Crop').slice(0, 60)} in ${String(district || 'District').slice(0, 60)}, ${String(state || 'AP/TS').slice(0, 40)}.
-Latest Soil Health Card readings (if available): ${JSON.stringify(soilReport || 'None logged yet')}
+Perform a visual leaf health & nutrient-deficiency screening for ${String(cropName || 'Crop').slice(0, 60)} in ${String(district || 'District').slice(0, 60)}, ${String(state || 'AP/TS').slice(0, 40)}.
+Latest Soil Health Card readings: ${JSON.stringify(soilReport || 'None logged yet')}
+Latest Field IoT Sensor readings (optional): ${JSON.stringify(iotReading || 'None connected')}
 
-Provide:
-1. Visual Observations (spots, chlorosis, curling, wilting, pest webbing, or healthy foliage)
-2. Top 2–3 Possible Stressors (biotic pest/fungal/viral or abiotic nutrient/soil pH linkage based on the Soil Health Card)
-3. Practical Field Precautions & IPM Steps (safe cultural/scouting actions before spraying)
-4. When to consult local Rythu Bharosa Kendra (RBK) / KVK / Agriculture Officer (include honest advisory disclaimer that AI photo screening is preliminary and NOT a laboratory diagnosis).`;
+SAFETY RULES:
+1. First inspect whether the image actually shows a plant leaf/foliage. If it is NOT a leaf (e.g. a person, document, vehicle, random object, or unreadable blur), set isSupportedLeaf=false, category="NOT_A_SUPPORTED_LEAF", confidencePct <= 45.
+2. Give an honest calibrated confidencePct (0-100). If lighting is poor, symptoms are ambiguous, or confidence is below 70, keep confidencePct < 70 so the app's 0.70 safety gate triggers.
+3. Combine leaf symptoms with Soil Health Card (N/P/K/pH/EC/moisture) and IoT readings to list evidence-backed soil/water contributors. Never claim laboratory certainty.`;
 
       const interaction = await ai.interactions.create({
         model: 'gemini-helium',
@@ -915,17 +917,175 @@ Provide:
           },
         ],
         system_instruction:
-          'You are an agronomy vision assistant for Andhra Pradesh and Telangana farmers. Never claim certainty or prescribe restricted banned pesticides. Always include an honest non-diagnostic disclaimer.',
+          'You are an agronomy vision assistant for Andhra Pradesh and Telangana farmers. Return strictly valid JSON matching the schema. Never prescribe banned pesticides or claim laboratory diagnosis.',
         generation_config: { thinking_level: 'low' },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              isSupportedLeaf: { type: 'boolean' },
+              category: {
+                type: 'string',
+                enum: ['HEALTHY', 'DISEASE', 'NUTRIENT_DEFICIENCY', 'PEST_STRESS', 'UNCERTAIN', 'NOT_A_SUPPORTED_LEAF'],
+              },
+              primaryLabel: { type: 'string' },
+              confidencePct: { type: 'integer' },
+              visualObservations: { type: 'string' },
+              soilLinkageCauses: {
+                type: 'array',
+                items: { type: 'string' },
+              },
+              ipmSteps: {
+                type: 'array',
+                items: { type: 'string' },
+              },
+              officerAdvice: { type: 'string' },
+            },
+            required: [
+              'isSupportedLeaf',
+              'category',
+              'primaryLabel',
+              'confidencePct',
+              'visualObservations',
+              'soilLinkageCauses',
+              'ipmSteps',
+              'officerAdvice',
+            ],
+          },
+        },
         store: false,
       });
 
+      const parsed = JSON.parse(interaction.output_text?.trim() || '{}') as {
+        isSupportedLeaf?: boolean;
+        category?: string;
+        primaryLabel?: string;
+        confidencePct?: number;
+        visualObservations?: string;
+        soilLinkageCauses?: string[];
+        ipmSteps?: string[];
+        officerAdvice?: string;
+      };
+
+      const confidencePct = Math.max(0, Math.min(100, Math.round(Number(parsed.confidencePct ?? 0))));
+      const isSupportedLeaf = Boolean(parsed.isSupportedLeaf) && parsed.category !== 'NOT_A_SUPPORTED_LEAF';
+      const uncertainGateTriggered = !isSupportedLeaf || confidencePct < 70;
+      const screenedAt = new Date().toISOString();
+
       return res.json({
-        analysis: interaction.output_text || 'Unable to analyze leaf image.',
+        result: {
+          isSupportedLeaf,
+          category: !isSupportedLeaf
+            ? 'NOT_A_SUPPORTED_LEAF'
+            : uncertainGateTriggered
+              ? 'UNCERTAIN'
+              : parsed.category || 'UNCERTAIN',
+          primaryLabel: parsed.primaryLabel || (isSupportedLeaf ? 'Uncertain Screening' : 'Not a Supported Leaf Photo'),
+          confidencePct,
+          uncertainGateTriggered,
+          visualObservations: parsed.visualObservations || '',
+          soilLinkageCauses: Array.isArray(parsed.soilLinkageCauses) ? parsed.soilLinkageCauses : [],
+          ipmSteps: Array.isArray(parsed.ipmSteps) ? parsed.ipmSteps : [],
+          officerAdvice:
+            parsed.officerAdvice ||
+            'Retake a clear daylight close-up photo or confirm with your local Rythu Bharosa Kendra (RBK) / KVK Agriculture Officer.',
+          screenedAt,
+        },
       });
     } catch (err) {
       return res.status(502).json({
         error: 'Leaf photo screening failed.',
+        details: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  // 7b. Soil Health Card OCR Extractor (Gemini Vision Structured JSON for EN + Telugu cards)
+  app.post('/api/gemini/soil-ocr', async (req: Request, res: Response) => {
+    const ai = getGeminiClient();
+    if (!ai) {
+      return res.status(503).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
+    }
+
+    try {
+      const { imageBase64, mimeType, lang } = req.body as {
+        imageBase64?: string;
+        mimeType?: string;
+        lang?: string;
+      };
+
+      if (!imageBase64 || !mimeType || !ALLOWED_IMAGE_MIMES.has(mimeType)) {
+        return res.status(400).json({ error: 'Please upload a JPEG, PNG, or WebP photo of your Soil Health Card.' });
+      }
+      if (imageBase64.length > 7_000_000) {
+        return res.status(400).json({ error: 'Soil report image is too large (max 5 MB).' });
+      }
+
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        input: [
+          {
+            type: 'image',
+            mime_type: mimeType as 'image/jpeg' | 'image/png' | 'image/webp',
+            data: imageBase64,
+          },
+          {
+            type: 'text',
+            text: `Extract numeric laboratory values from this Indian Soil Health Card or agricultural soil test report (English or Telugu).
+Return null for any field not clearly printed on the document — NEVER invent numbers.
+Also provide extractionNotes in ${lang === 'te' ? 'Telugu (తెలుగు)' : 'English'} reminding the farmer to verify every number before saving.`,
+          },
+        ],
+        system_instruction:
+          'You are a precision OCR extractor for Indian Soil Health Cards (N, P, K in kg/ha, pH, EC in dS/m, Moisture %, Organic Carbon %, Zinc/Iron/Sulphur in ppm, and testDate in YYYY-MM-DD). Output strict JSON only.',
+        generation_config: { thinking_level: 'low' },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              nitrogen: { type: ['number', 'null'] },
+              phosphorus: { type: ['number', 'null'] },
+              potassium: { type: ['number', 'null'] },
+              ph: { type: ['number', 'null'] },
+              ec: { type: ['number', 'null'] },
+              moisture: { type: ['number', 'null'] },
+              organicCarbonPct: { type: ['number', 'null'] },
+              zincPpm: { type: ['number', 'null'] },
+              ironPpm: { type: ['number', 'null'] },
+              sulphurPpm: { type: ['number', 'null'] },
+              testDate: { type: ['string', 'null'] },
+              confidencePct: { type: 'integer' },
+              extractionNotes: { type: 'string' },
+            },
+            required: [
+              'nitrogen',
+              'phosphorus',
+              'potassium',
+              'ph',
+              'ec',
+              'moisture',
+              'organicCarbonPct',
+              'zincPpm',
+              'ironPpm',
+              'sulphurPpm',
+              'testDate',
+              'confidencePct',
+              'extractionNotes',
+            ],
+          },
+        },
+        store: false,
+      });
+
+      const extracted = JSON.parse(interaction.output_text?.trim() || '{}');
+      return res.json({ extracted, extractedAt: new Date().toISOString() });
+    } catch (err) {
+      return res.status(502).json({
+        error: 'Soil Health Card OCR extraction failed.',
         details: err instanceof Error ? err.message : String(err),
       });
     }
@@ -1341,6 +1501,678 @@ Return a structured SOC triage report.`,
         details: err instanceof Error ? err.message : String(err),
       });
     }
+  });
+
+  // 13. Optional ESP32 Field IoT Telemetry Pipeline (Ch 12.4 & Test Case T8)
+  // Uses scrypt-hashed device keys + timing-safe compare + strict physical sensor bounds
+  interface IotDeviceRecord {
+    deviceId: string;
+    label: string;
+    district: string;
+    saltHex: string;
+    keyHashHex: string;
+    createdAt: string;
+    revoked: boolean;
+  }
+  interface IotReadingRecord {
+    id: string;
+    deviceId: string;
+    district: string;
+    moisture: number;
+    temp: number;
+    humidity: number;
+    ph?: number;
+    at: string;
+  }
+
+  const iotDevices = new Map<string, IotDeviceRecord>();
+  const iotReadings: IotReadingRecord[] = [];
+
+  const hashDeviceKey = (plainKey: string, saltHex: string) =>
+    crypto.scryptSync(plainKey, saltHex, 32).toString('hex');
+
+  const verifyDeviceKey = (plainKey: string, saltHex: string, storedHashHex: string) => {
+    const candidate = Buffer.from(hashDeviceKey(plainKey, saltHex), 'hex');
+    const expected = Buffer.from(storedHashHex, 'hex');
+    if (candidate.length !== expected.length) return false;
+    return crypto.timingSafeEqual(candidate, expected);
+  };
+
+  app.post('/api/iot/devices', (req: Request, res: Response) => {
+    const body = (req.body || {}) as { label?: string; district?: string };
+    const label = String(body.label || 'ESP32 Field Node #1').replace(/[<>]/g, '').trim().slice(0, 60);
+    const district = String(body.district || 'Guntur').replace(/[<>]/g, '').trim().slice(0, 40);
+    const deviceId = crypto.randomBytes(12).toString('hex'); // 24-hex ObjectId format matching Ch 12.4
+    const plainKey = `agm_iot_${crypto.randomBytes(16).toString('hex')}`;
+    const saltHex = crypto.randomBytes(16).toString('hex');
+    const keyHashHex = hashDeviceKey(plainKey, saltHex);
+
+    const rec: IotDeviceRecord = {
+      deviceId,
+      label,
+      district,
+      saltHex,
+      keyHashHex,
+      createdAt: new Date().toISOString(),
+      revoked: false,
+    };
+    iotDevices.set(deviceId, rec);
+
+    return res.status(201).json({
+      deviceId,
+      deviceKey: plainKey, // Displayed once for ESP32 secrets.h; server only keeps scrypt hash
+      label: rec.label,
+      district: rec.district,
+      createdAt: rec.createdAt,
+    });
+  });
+
+  app.post('/api/iot/readings', (req: Request, res: Response) => {
+    const deviceId = String(req.get('x-device-id') || '').trim();
+    const deviceKey = String(req.get('x-device-key') || '').trim();
+
+    if (!/^[a-f0-9]{24}$/i.test(deviceId) || !deviceKey) {
+      return res.status(401).json({ error: 'Unauthorized: valid x-device-id and x-device-key headers are required.' });
+    }
+    const dev = iotDevices.get(deviceId);
+    if (!dev || dev.revoked || !verifyDeviceKey(deviceKey, dev.saltHex, dev.keyHashHex)) {
+      return res.status(401).json({ error: 'Unauthorized: invalid or revoked IoT device credentials.' });
+    }
+
+    const body = (req.body || {}) as {
+      moisture?: unknown;
+      temp?: unknown;
+      humidity?: unknown;
+      ph?: unknown;
+    };
+    const moisture = Number(body.moisture);
+    const temp = Number(body.temp);
+    const humidity = Number(body.humidity);
+    const hasPh = body.ph !== undefined && body.ph !== null && body.ph !== '';
+    const ph = hasPh ? Number(body.ph) : undefined;
+
+    if (
+      !Number.isFinite(moisture) || moisture < 0 || moisture > 100 ||
+      !Number.isFinite(temp) || temp < -10 || temp > 70 ||
+      !Number.isFinite(humidity) || humidity < 0 || humidity > 100 ||
+      (ph !== undefined && (!Number.isFinite(ph) || ph < 0 || ph > 14))
+    ) {
+      return res.status(400).json({
+        error: 'Sensor reading rejected: values outside physical limits (moisture 0–100%, temp -10..70°C, humidity 0–100%, pH 0–14).',
+      });
+    }
+
+    const reading: IotReadingRecord = {
+      id: `iot_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      deviceId,
+      district: dev.district,
+      moisture: Number(moisture.toFixed(1)),
+      temp: Number(temp.toFixed(1)),
+      humidity: Number(humidity.toFixed(1)),
+      ...(ph !== undefined ? { ph: Number(ph.toFixed(2)) } : {}),
+      at: new Date().toISOString(),
+    };
+    iotReadings.unshift(reading);
+    if (iotReadings.length > 60) iotReadings.pop();
+
+    return res.status(201).json({ reading });
+  });
+
+  app.get('/api/iot/readings', (req: Request, res: Response) => {
+    const deviceId = String(req.query.deviceId || '').trim();
+    const filtered = deviceId ? iotReadings.filter((r) => r.deviceId === deviceId) : iotReadings;
+    return res.json({ readings: filtered.slice(0, 20) });
+  });
+
+  // 14. Live Server Security Events Ring Buffer (Real runtime server rejections & audit trail)
+  interface ServerSecurityEvent {
+    id: string;
+    at: string;
+    category: 'AUTH' | 'RBAC' | 'MARKETPLACE' | 'IOT' | 'UPLOAD';
+    action: string;
+    httpStatus: number;
+    detail: string;
+  }
+  const serverSecurityEvents: ServerSecurityEvent[] = [];
+  const logSecurityEvent = (
+    category: ServerSecurityEvent['category'],
+    action: string,
+    httpStatus: number,
+    detail: string
+  ) => {
+    serverSecurityEvents.unshift({
+      id: `sec_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+      at: new Date().toISOString(),
+      category,
+      action,
+      httpStatus,
+      detail: detail.slice(0, 220),
+    });
+    if (serverSecurityEvents.length > 80) serverSecurityEvents.pop();
+  };
+
+  app.get('/api/security/events', (_req: Request, res: Response) => {
+    return res.json({
+      source: 'LIVE_SERVER_EVENTS',
+      count: serverSecurityEvents.length,
+      events: serverSecurityEvents.slice(0, 40),
+    });
+  });
+
+  // 15. Server-Side Auth, First-Run Admin Claim & Role-Protected Marketplace API (Modules 6 & 18, Tests T1/T2/T7)
+  type AppUserRole = 'farmer' | 'buyer' | 'admin';
+  interface AuthUserRecord {
+    id: string;
+    name: string;
+    phone: string;
+    role: AppUserRole;
+    saltHex: string;
+    passwordHashHex: string;
+    consentAt: string;
+    createdAt: string;
+  }
+  interface AuthTokenPayload {
+    sub: string;
+    name: string;
+    phone: string;
+    role: AppUserRole;
+    exp: number;
+    jti: string;
+  }
+  interface RequestWithAuth extends Request {
+    authUser?: AuthTokenPayload;
+  }
+
+  const AUTH_TOKEN_SECRET = process.env.AUTH_TOKEN_SECRET || crypto.randomBytes(32).toString('hex');
+  const authUsersByPhone = new Map<string, AuthUserRecord>();
+  const revokedTokenJtis = new Set<string>();
+  const authRateWindows = new Map<string, { count: number; resetAt: number }>();
+
+  let claimedAdmin: {
+    id: string;
+    name: string;
+    saltHex: string;
+    passcodeHashHex: string;
+    claimedAt: string;
+  } | null = null;
+
+  const envAdminPasscode = (process.env.ADMIN_PASSCODE || '').trim();
+
+  const signAuthToken = (user: { id: string; name: string; phone: string; role: AppUserRole }): string => {
+    const payload: AuthTokenPayload = {
+      sub: user.id,
+      name: user.name,
+      phone: user.phone,
+      role: user.role,
+      exp: Date.now() + 2 * 60 * 60 * 1000, // 2 hours
+      jti: crypto.randomBytes(8).toString('hex'),
+    };
+    const encoded = Buffer.from(JSON.stringify(payload)).toString('base64url');
+    const sig = crypto.createHmac('sha256', AUTH_TOKEN_SECRET).update(encoded).digest('base64url');
+    return `${encoded}.${sig}`;
+  };
+
+  const verifyAuthToken = (rawHeader?: string): AuthTokenPayload | null => {
+    if (!rawHeader || !rawHeader.startsWith('Bearer ')) return null;
+    const token = rawHeader.slice(7).trim();
+    const parts = token.split('.');
+    if (parts.length !== 2) return null;
+    const [encoded, sig] = parts;
+    const expectedSig = crypto.createHmac('sha256', AUTH_TOKEN_SECRET).update(encoded).digest('base64url');
+    const sigBuf = Buffer.from(sig);
+    const expBuf = Buffer.from(expectedSig);
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) return null;
+    try {
+      const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as AuthTokenPayload;
+      if (!payload || typeof payload.exp !== 'number' || payload.exp < Date.now()) return null;
+      if (revokedTokenJtis.has(payload.jti)) return null;
+      return payload;
+    } catch {
+      return null;
+    }
+  };
+
+  const checkAuthRateLimit = (req: Request, res: Response, next: NextFunction) => {
+    const ip = req.ip || 'local';
+    const now = Date.now();
+    const bucket = authRateWindows.get(ip);
+    if (!bucket || bucket.resetAt < now) {
+      authRateWindows.set(ip, { count: 1, resetAt: now + 15 * 60 * 1000 });
+      return next();
+    }
+    bucket.count += 1;
+    if (bucket.count > 60) {
+      logSecurityEvent('AUTH', 'RATE_LIMIT_EXCEEDED', 429, `Auth rate limit triggered for ${ip}`);
+      return res.status(429).json({ message: 'Too many authentication attempts. Please try again later.' });
+    }
+    return next();
+  };
+
+  const requireRole =
+    (...roles: AppUserRole[]) =>
+    (req: RequestWithAuth, res: Response, next: NextFunction) => {
+      const parsed = verifyAuthToken(req.headers.authorization);
+      if (!parsed) {
+        logSecurityEvent('RBAC', 'MISSING_OR_INVALID_TOKEN', 401, `${req.method} ${req.path} rejected without valid Bearer session`);
+        return res.status(401).json({ message: 'Login required' });
+      }
+      if (!roles.includes(parsed.role)) {
+        logSecurityEvent(
+          'RBAC',
+          'FORBIDDEN_ROLE',
+          403,
+          `Role "${parsed.role}" blocked from ${req.method} ${req.path} (required: ${roles.join('/')})`
+        );
+        return res.status(403).json({ message: `Forbidden: requires ${roles.join(' or ')} role` });
+      }
+      req.authUser = parsed;
+      return next();
+    };
+
+  const PHONE_REGEX = /^[6-9]\d{9}$/;
+
+  app.post('/api/auth/register', checkAuthRateLimit, (req: Request, res: Response) => {
+    const body = (req.body || {}) as {
+      name?: unknown;
+      phone?: unknown;
+      password?: unknown;
+      role?: unknown;
+      consentAccepted?: unknown;
+    };
+    const name = String(body.name || '').replace(/[<>]/g, '').trim();
+    const phone = String(body.phone || '').trim();
+    const password = String(body.password || '');
+    const role = String(body.role || '');
+    const consentAccepted = body.consentAccepted !== false;
+
+    if (
+      name.length < 2 ||
+      name.length > 80 ||
+      !PHONE_REGEX.test(phone) ||
+      password.length < 8 ||
+      password.length > 72 ||
+      (role !== 'farmer' && role !== 'buyer') ||
+      !consentAccepted
+    ) {
+      logSecurityEvent('AUTH', 'INVALID_REGISTRATION_INPUT', 400, `Rejected registration for phone "${phone.slice(0, 14)}"`);
+      return res.status(400).json({ message: 'Invalid input' });
+    }
+
+    if (authUsersByPhone.has(phone)) {
+      return res.status(409).json({ message: 'Already registered' });
+    }
+
+    const saltHex = crypto.randomBytes(16).toString('hex');
+    const passwordHashHex = hashDeviceKey(password, saltHex);
+    const now = new Date().toISOString();
+    const rec: AuthUserRecord = {
+      id: `usr_${crypto.randomBytes(6).toString('hex')}`,
+      name,
+      phone,
+      role,
+      saltHex,
+      passwordHashHex,
+      consentAt: now,
+      createdAt: now,
+    };
+    authUsersByPhone.set(phone, rec);
+
+    const token = signAuthToken({ id: rec.id, name: rec.name, phone: rec.phone, role: rec.role });
+    return res.status(201).json({
+      message: 'Registered',
+      user: { id: rec.id, name: rec.name, phone: rec.phone, role: rec.role, consentAt: rec.consentAt },
+      token,
+    });
+  });
+
+  app.post('/api/auth/login', checkAuthRateLimit, (req: Request, res: Response) => {
+    const body = (req.body || {}) as { phone?: unknown; password?: unknown };
+    const phone = String(body.phone || '').trim();
+    const password = String(body.password || '');
+
+    const user = PHONE_REGEX.test(phone) ? authUsersByPhone.get(phone) : undefined;
+    if (!user || password.length < 1 || password.length > 72 || !verifyDeviceKey(password, user.saltHex, user.passwordHashHex)) {
+      logSecurityEvent('AUTH', 'LOGIN_FAILED', 401, `Rejected login attempt (generic 401 returned, no enumeration)`);
+      return res.status(401).json({ message: 'Wrong phone or password' });
+    }
+
+    const token = signAuthToken({ id: user.id, name: user.name, phone: user.phone, role: user.role });
+    return res.json({
+      user: { id: user.id, name: user.name, phone: user.phone, role: user.role },
+      role: user.role,
+      token,
+    });
+  });
+
+  app.get('/api/auth/me', (req: Request, res: Response) => {
+    const parsed = verifyAuthToken(req.headers.authorization);
+    if (!parsed) {
+      return res.status(401).json({ message: 'Login required' });
+    }
+    return res.json({
+      user: { id: parsed.sub, name: parsed.name, phone: parsed.phone, role: parsed.role },
+    });
+  });
+
+  app.post('/api/auth/logout', (req: Request, res: Response) => {
+    const parsed = verifyAuthToken(req.headers.authorization);
+    if (parsed) {
+      revokedTokenJtis.add(parsed.jti);
+    }
+    return res.json({ ok: true });
+  });
+
+  app.get('/api/auth/admin/status', (_req: Request, res: Response) => {
+    return res.json({
+      adminConfigured: Boolean(envAdminPasscode.length >= 8 || claimedAdmin),
+      viaEnv: envAdminPasscode.length >= 8,
+    });
+  });
+
+  app.post('/api/auth/admin/claim', checkAuthRateLimit, (req: Request, res: Response) => {
+    if (envAdminPasscode.length >= 8 || claimedAdmin) {
+      return res.status(409).json({ message: 'Admin passcode is already configured. Please sign in.' });
+    }
+    const body = (req.body || {}) as { name?: unknown; passcode?: unknown };
+    const name = String(body.name || 'Marketplace Admin').replace(/[<>]/g, '').trim().slice(0, 60) || 'Marketplace Admin';
+    const passcode = String(body.passcode || '');
+    if (passcode.length < 8 || passcode.length > 72) {
+      return res.status(400).json({ message: 'Admin passcode must be 8–72 characters.' });
+    }
+    const saltHex = crypto.randomBytes(16).toString('hex');
+    claimedAdmin = {
+      id: `adm_${crypto.randomBytes(6).toString('hex')}`,
+      name,
+      saltHex,
+      passcodeHashHex: hashDeviceKey(passcode, saltHex),
+      claimedAt: new Date().toISOString(),
+    };
+    const token = signAuthToken({ id: claimedAdmin.id, name: claimedAdmin.name, phone: 'admin', role: 'admin' });
+    logSecurityEvent('AUTH', 'ADMIN_CLAIMED', 201, `First-run Admin workspace claimed by ${claimedAdmin.name}`);
+    return res.status(201).json({
+      user: { id: claimedAdmin.id, name: claimedAdmin.name, phone: 'admin', role: 'admin' as const },
+      role: 'admin',
+      token,
+    });
+  });
+
+  app.post('/api/auth/admin/login', checkAuthRateLimit, (req: Request, res: Response) => {
+    const body = (req.body || {}) as { passcode?: unknown };
+    const passcode = String(body.passcode || '');
+    if (passcode.length < 8 || passcode.length > 72) {
+      logSecurityEvent('AUTH', 'ADMIN_LOGIN_FAILED', 401, 'Invalid admin passcode length');
+      return res.status(401).json({ message: 'Invalid admin credentials' });
+    }
+
+    let ok = false;
+    let adminId = 'adm_env';
+    let adminName = 'Marketplace Admin';
+
+    if (envAdminPasscode.length >= 8) {
+      const a = crypto.createHash('sha256').update(passcode).digest();
+      const b = crypto.createHash('sha256').update(envAdminPasscode).digest();
+      ok = crypto.timingSafeEqual(a, b);
+    } else if (claimedAdmin) {
+      ok = verifyDeviceKey(passcode, claimedAdmin.saltHex, claimedAdmin.passcodeHashHex);
+      adminId = claimedAdmin.id;
+      adminName = claimedAdmin.name;
+    }
+
+    if (!ok) {
+      logSecurityEvent('AUTH', 'ADMIN_LOGIN_FAILED', 401, 'Admin login rejected');
+      return res.status(401).json({ message: 'Invalid admin credentials' });
+    }
+
+    const token = signAuthToken({ id: adminId, name: adminName, phone: 'admin', role: 'admin' });
+    return res.json({
+      user: { id: adminId, name: adminName, phone: 'admin', role: 'admin' as const },
+      role: 'admin',
+      token,
+    });
+  });
+
+  // Marketplace Domain Store (Starts EMPTY — zero fabricated verified companies or contacts)
+  interface ServerBuyerAccount {
+    id: string;
+    ownerUserId: string;
+    companyName: string;
+    licenceOrGst: string;
+    state: string;
+    district: string;
+    contactLabel: string;
+    verified: boolean;
+    verifiedAt: string | null;
+    reliabilityScore: number;
+    createdAt: string;
+  }
+  interface ServerBuyerRequirement {
+    id: string;
+    buyerId: string;
+    commodityId: string;
+    neededQtyQuintals: number;
+    offeredPriceRsQ: number;
+    grade: string;
+    validTill: string;
+    district: string;
+    createdAt: string;
+  }
+  interface ServerMarketplaceOffer {
+    id: string;
+    listingLabel: string;
+    buyerId: string;
+    buyerCompany: string;
+    farmerUserId?: string;
+    offeredPriceRsQ: number;
+    quantityQuintals: number;
+    status: 'pending' | 'accepted' | 'declined';
+    deliveryStatus: string;
+    paymentStatus: string;
+    createdAt: string;
+  }
+
+  const marketplaceBuyers: ServerBuyerAccount[] = [];
+  const marketplaceRequirements: ServerBuyerRequirement[] = [];
+  const marketplaceOffers: ServerMarketplaceOffer[] = [];
+  const marketplaceAuditLogs: string[] = [];
+
+  app.get('/api/marketplace/state', (req: Request, res: Response) => {
+    const caller = verifyAuthToken(req.headers.authorization);
+    const acceptedBuyerIds = new Set(
+      marketplaceOffers.filter((o) => o.status === 'accepted').map((o) => o.buyerId)
+    );
+
+    const sanitizedBuyers = marketplaceBuyers.map((b) => {
+      const canViewContact =
+        caller?.role === 'admin' ||
+        caller?.sub === b.ownerUserId ||
+        acceptedBuyerIds.has(b.id);
+      return {
+        ...b,
+        contactLabel: canViewContact
+          ? b.contactLabel
+          : b.verified
+            ? 'Verified Desk · Unlocks Only After Offer Acceptance'
+            : 'Hidden Pending Admin Verification',
+      };
+    });
+
+    return res.json({
+      buyers: sanitizedBuyers,
+      requirements: marketplaceRequirements,
+      offers: marketplaceOffers,
+      auditLogs: marketplaceAuditLogs.slice(0, 40),
+    });
+  });
+
+  app.post('/api/marketplace/buyers', requireRole('buyer'), (req: RequestWithAuth, res: Response) => {
+    const body = (req.body || {}) as {
+      companyName?: unknown;
+      licenceOrGst?: unknown;
+      state?: unknown;
+      district?: unknown;
+      contactLabel?: unknown;
+    };
+    const companyName = String(body.companyName || '').replace(/[<>]/g, '').trim().slice(0, 90);
+    const licenceOrGst = String(body.licenceOrGst || '').replace(/[<>]/g, '').trim().slice(0, 40);
+    const state = String(body.state || 'Andhra Pradesh').replace(/[<>]/g, '').trim().slice(0, 40);
+    const district = String(body.district || 'Guntur').replace(/[<>]/g, '').trim().slice(0, 40);
+    const contactLabel = String(body.contactLabel || '').replace(/[<>]/g, '').trim().slice(0, 80);
+
+    if (companyName.length < 3 || licenceOrGst.length < 5 || contactLabel.length < 5) {
+      return res.status(400).json({ message: 'Company name, GST/APMC licence, and contact details are required.' });
+    }
+
+    const buyer: ServerBuyerAccount = {
+      id: `buyer_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+      ownerUserId: req.authUser!.sub,
+      companyName,
+      licenceOrGst,
+      state,
+      district,
+      contactLabel,
+      verified: false, // Strictly unverified until Admin approves
+      verifiedAt: null,
+      reliabilityScore: 0.85,
+      createdAt: new Date().toISOString(),
+    };
+    marketplaceBuyers.unshift(buyer);
+    marketplaceAuditLogs.unshift(
+      `${buyer.createdAt.slice(0, 10)} · Buyer registered "${buyer.companyName}" (${buyer.licenceOrGst}) — Pending Admin Review`
+    );
+    return res.status(201).json({ buyer });
+  });
+
+  app.patch('/api/marketplace/admin/buyers/:id/verify', requireRole('admin'), (req: RequestWithAuth, res: Response) => {
+    const buyerId = String(req.params.id || '').trim();
+    const target = marketplaceBuyers.find((b) => b.id === buyerId);
+    if (!target) {
+      return res.status(404).json({ message: 'Buyer account not found.' });
+    }
+    const approve = Boolean((req.body as { approve?: unknown })?.approve);
+    const today = new Date().toISOString().slice(0, 10);
+    target.verified = approve;
+    target.verifiedAt = approve ? today : null;
+    const entry = `${today} · Admin (${req.authUser!.name}) ${approve ? 'VERIFIED' : 'REVOKED'} "${target.companyName}" (${target.licenceOrGst})`;
+    marketplaceAuditLogs.unshift(entry);
+    logSecurityEvent('MARKETPLACE', approve ? 'BUYER_VERIFIED' : 'BUYER_REVOKED', 200, entry);
+    return res.json({ buyer: target, auditEntry: entry });
+  });
+
+  app.post('/api/marketplace/requirements', requireRole('buyer'), (req: RequestWithAuth, res: Response) => {
+    const body = (req.body || {}) as {
+      buyerId?: unknown;
+      commodityId?: unknown;
+      neededQtyQuintals?: unknown;
+      offeredPriceRsQ?: unknown;
+      grade?: unknown;
+      validTill?: unknown;
+    };
+    const buyerId = String(body.buyerId || '').trim();
+    const buyer = marketplaceBuyers.find((b) => b.id === buyerId);
+    if (!buyer) {
+      return res.status(404).json({ message: 'Register your buyer company profile first.' });
+    }
+    if (buyer.ownerUserId !== req.authUser!.sub) {
+      return res.status(403).json({ message: 'Forbidden: you can only post requirements for your own buyer profile.' });
+    }
+    if (!buyer.verified) {
+      logSecurityEvent(
+        'MARKETPLACE',
+        'UNVERIFIED_BUYER_BLOCKED',
+        403,
+        `Blocked unverified buyer "${buyer.companyName}" from posting crop requirement`
+      );
+      return res.status(403).json({
+        message: 'Blocked: Unverified buyers cannot post crop requirements until Admin completes verification.',
+      });
+    }
+
+    const neededQtyQuintals = Number(body.neededQtyQuintals);
+    const offeredPriceRsQ = Number(body.offeredPriceRsQ);
+    if (!Number.isFinite(neededQtyQuintals) || neededQtyQuintals < 1 || !Number.isFinite(offeredPriceRsQ) || offeredPriceRsQ < 100) {
+      return res.status(400).json({ message: 'Quantity (>= 1 q) and offered price (>= ₹100/q) are required.' });
+    }
+
+    const requirement: ServerBuyerRequirement = {
+      id: `req_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+      buyerId: buyer.id,
+      commodityId: String(body.commodityId || 'tomato').replace(/[<>]/g, '').slice(0, 40),
+      neededQtyQuintals: Math.round(neededQtyQuintals),
+      offeredPriceRsQ: Math.round(offeredPriceRsQ),
+      grade: String(body.grade || 'Grade A').replace(/[<>]/g, '').slice(0, 30),
+      validTill: String(body.validTill || '2027-02-01').slice(0, 16),
+      district: buyer.district,
+      createdAt: new Date().toISOString(),
+    };
+    marketplaceRequirements.unshift(requirement);
+    return res.status(201).json({ requirement });
+  });
+
+  app.post('/api/marketplace/offers', requireRole('farmer', 'buyer'), (req: RequestWithAuth, res: Response) => {
+    const body = (req.body || {}) as {
+      buyerId?: unknown;
+      listingLabel?: unknown;
+      offeredPriceRsQ?: unknown;
+      quantityQuintals?: unknown;
+    };
+    const buyer = marketplaceBuyers.find((b) => b.id === String(body.buyerId || '').trim());
+    if (!buyer || !buyer.verified) {
+      return res.status(403).json({ message: 'Blocked: Offers are only allowed with Admin-verified buyers.' });
+    }
+    const offeredPriceRsQ = Number(body.offeredPriceRsQ);
+    const quantityQuintals = Number(body.quantityQuintals);
+    if (!Number.isFinite(offeredPriceRsQ) || offeredPriceRsQ < 100 || !Number.isFinite(quantityQuintals) || quantityQuintals < 1) {
+      return res.status(400).json({ message: 'Valid price and quantity are required.' });
+    }
+
+    const offer: ServerMarketplaceOffer = {
+      id: `off_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+      listingLabel: String(body.listingLabel || 'Produce Lot').replace(/[<>]/g, '').slice(0, 100),
+      buyerId: buyer.id,
+      buyerCompany: buyer.companyName,
+      farmerUserId: req.authUser!.role === 'farmer' ? req.authUser!.sub : undefined,
+      offeredPriceRsQ: Math.round(offeredPriceRsQ),
+      quantityQuintals: Math.round(quantityQuintals),
+      status: 'pending',
+      deliveryStatus: 'Awaiting Farmer Acceptance',
+      paymentStatus: 'Unpaid',
+      createdAt: new Date().toISOString().slice(0, 10),
+    };
+    marketplaceOffers.unshift(offer);
+    return res.status(201).json({ offer });
+  });
+
+  app.patch('/api/marketplace/offers/:id', requireRole('farmer', 'buyer', 'admin'), (req: RequestWithAuth, res: Response) => {
+    const offer = marketplaceOffers.find((o) => o.id === String(req.params.id || '').trim());
+    if (!offer) {
+      return res.status(404).json({ message: 'Offer not found.' });
+    }
+    const body = (req.body || {}) as {
+      status?: unknown;
+      deliveryStatus?: unknown;
+      paymentStatus?: unknown;
+    };
+
+    if (body.status === 'accepted' || body.status === 'declined') {
+      if (req.authUser!.role !== 'farmer' && req.authUser!.role !== 'admin') {
+        return res.status(403).json({ message: 'Only the farmer can accept or decline an offer.' });
+      }
+      offer.status = body.status;
+      offer.deliveryStatus =
+        body.status === 'accepted' ? 'Contacts Shared · Ready for Dispatch' : 'Offer Declined';
+    }
+    if (typeof body.deliveryStatus === 'string' && body.deliveryStatus.trim()) {
+      offer.deliveryStatus = body.deliveryStatus.replace(/[<>]/g, '').trim().slice(0, 60);
+    }
+    if (typeof body.paymentStatus === 'string' && body.paymentStatus.trim()) {
+      offer.paymentStatus = body.paymentStatus.replace(/[<>]/g, '').trim().slice(0, 40);
+    }
+
+    const buyer = marketplaceBuyers.find((b) => b.id === offer.buyerId);
+    return res.json({
+      offer,
+      unlockedContact: offer.status === 'accepted' && buyer ? buyer.contactLabel : null,
+    });
   });
 
   // Dev Vite middleware vs Production static assets

@@ -8,15 +8,20 @@ import {
   ShieldCheck,
   Store,
   Trash2,
+  Volume2,
 } from 'lucide-react';
 import { CommodityInfo, DistrictInfo, SeasonType, StateName } from '../data/masterData';
 import { Lang, t } from '../data/i18n';
 import { FiveYearAnalysis } from '../lib/analyticsEngine';
 import { InsuranceDraftDoc, ProduceListingDoc } from '../lib/firestoreRepo';
+import { speakBilingual } from '../lib/liveApi';
 import { FarmFinancePanel } from './FarmFinancePanel';
+import { BuyerMarketplacePanel, WorkspaceRole } from './BuyerMarketplacePanel';
 
 interface SellSectionProps {
   lang: Lang;
+  role: WorkspaceRole;
+  onRoleChange: (role: WorkspaceRole) => void;
   stateName: StateName;
   district: DistrictInfo;
   mandi: string;
@@ -36,6 +41,8 @@ interface SellSectionProps {
 
 export const SellSection: React.FC<SellSectionProps> = ({
   lang,
+  role,
+  onRoleChange,
   stateName,
   district,
   mandi,
@@ -60,35 +67,62 @@ export const SellSection: React.FC<SellSectionProps> = ({
   const [listNotes, setListNotes] = useState('');
   const [listSaving, setListSaving] = useState(false);
 
-  // 2. Intermediary vs Direct-to-Industry Profit Calculator
-  const [calcQty, setCalcQty] = useState(40);
-  const [commissionPct, setCommissionPct] = useState(4.0);
-  const [hamaliPerQ, setHamaliPerQ] = useState(45);
-  const [mandiTransportRs, setMandiTransportRs] = useState(3200);
-  const [directPremiumPct, setDirectPremiumPct] = useState(5.5);
-  const [directTransportRs, setDirectTransportRs] = useState(4200);
+  // 2. Intermediary vs Direct-to-Industry Net Profit Calculator (Module 7 Complete)
+  const [calcQty, setCalcQty] = useState(20);
+  const [mandiPriceInput, setMandiPriceInput] = useState(latestPrice);
+  const [directBuyerPrice, setDirectBuyerPrice] = useState(Math.round(latestPrice * 1.05));
+  const [commissionPct, setCommissionPct] = useState(6.0);
+  const [loadingPerQ, setLoadingPerQ] = useState(30);
+  const [mandiTransportRs, setMandiTransportRs] = useState(1000);
+  const [directTransportRs, setDirectTransportRs] = useState(2500);
+  const [packagingRs, setPackagingRs] = useState(600);
+  const [storageFeeRs, setStorageFeeRs] = useState(0);
+  const [otherExpenseRs, setOtherExpenseRs] = useState(0);
+  const [cultivationCostRs, setCultivationCostRs] = useState(30000);
 
   const profitComparison = useMemo(() => {
-    const grossMandi = calcQty * latestPrice;
-    const commissionRs = grossMandi * (commissionPct / 100);
-    const hamaliRs = calcQty * hamaliPerQ;
-    const netMandi = Math.round(grossMandi - commissionRs - hamaliRs - mandiTransportRs);
+    const grossMandi = Math.round(calcQty * mandiPriceInput);
+    const commissionRs = Math.round(grossMandi * (commissionPct / 100));
+    const loadingRs = Math.round(calcQty * loadingPerQ);
+    const totalMandiExpenses = commissionRs + loadingRs + mandiTransportRs + packagingRs + storageFeeRs + otherExpenseRs;
+    const netMandi = Math.round(grossMandi - totalMandiExpenses);
+    const finalMandiProfit = Math.round(netMandi - cultivationCostRs);
 
-    const directUnitPrice = Math.round(latestPrice * (1 + directPremiumPct / 100));
-    const grossDirect = calcQty * directUnitPrice;
-    const netDirect = Math.round(grossDirect - directTransportRs);
+    const grossDirect = Math.round(calcQty * directBuyerPrice);
+    const totalDirectExpenses = loadingRs + directTransportRs + packagingRs + storageFeeRs + otherExpenseRs;
+    const netDirect = Math.round(grossDirect - totalDirectExpenses);
+    const finalDirectProfit = Math.round(netDirect - cultivationCostRs);
+
     const extraProfit = netDirect - netMandi;
+    const recommendedChannel =
+      extraProfit > 0 ? 'Direct-to-Industry Selling' : extraProfit < 0 ? 'Mandi / Intermediary Channel' : 'Equal Net Income';
 
     return {
       grossMandi,
-      commissionRs: Math.round(commissionRs),
-      hamaliRs: Math.round(hamaliRs),
+      commissionRs,
+      totalMandiExpenses,
       netMandi,
-      directUnitPrice,
+      finalMandiProfit,
+      grossDirect,
+      totalDirectExpenses,
       netDirect,
+      finalDirectProfit,
       extraProfit,
+      recommendedChannel,
     };
-  }, [calcQty, latestPrice, commissionPct, hamaliPerQ, mandiTransportRs, directPremiumPct, directTransportRs]);
+  }, [
+    calcQty,
+    mandiPriceInput,
+    directBuyerPrice,
+    commissionPct,
+    loadingPerQ,
+    mandiTransportRs,
+    directTransportRs,
+    packagingRs,
+    storageFeeRs,
+    otherExpenseRs,
+    cultivationCostRs,
+  ]);
 
   // 3. Store Now vs Sell Today Calculator
   const [storeQty, setStoreQty] = useState(40);
@@ -208,7 +242,27 @@ export const SellSection: React.FC<SellSectionProps> = ({
                 min={1}
                 value={calcQty}
                 onChange={(e) => setCalcQty(Math.max(1, Number(e.target.value)))}
-                className="w-full rounded-lg border border-stone-300 px-2.5 py-2 font-mono tabular-nums"
+                className="w-full rounded-lg border border-stone-300 px-2.5 py-1.5 font-mono tabular-nums"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-stone-500">Mandi Price (₹/q)</span>
+              <input
+                type="number"
+                min={100}
+                value={mandiPriceInput}
+                onChange={(e) => setMandiPriceInput(Math.max(0, Number(e.target.value)))}
+                className="w-full rounded-lg border border-stone-300 px-2.5 py-1.5 font-mono tabular-nums"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-stone-500">Buyer Price (₹/q)</span>
+              <input
+                type="number"
+                min={100}
+                value={directBuyerPrice}
+                onChange={(e) => setDirectBuyerPrice(Math.max(0, Number(e.target.value)))}
+                className="w-full rounded-lg border border-stone-300 px-2.5 py-1.5 font-mono tabular-nums"
               />
             </label>
             <label className="space-y-1">
@@ -219,81 +273,105 @@ export const SellSection: React.FC<SellSectionProps> = ({
                 min={0}
                 max={15}
                 value={commissionPct}
-                onChange={(e) => setCommissionPct(Number(e.target.value))}
-                className="w-full rounded-lg border border-stone-300 px-2.5 py-2 font-mono tabular-nums"
+                onChange={(e) => setCommissionPct(Math.max(0, Number(e.target.value)))}
+                className="w-full rounded-lg border border-stone-300 px-2.5 py-1.5 font-mono tabular-nums"
               />
             </label>
             <label className="space-y-1">
-              <span className="text-stone-500">Hamali (₹/q)</span>
+              <span className="text-stone-500">Loading/Unloading (₹/q)</span>
               <input
                 type="number"
                 min={0}
-                value={hamaliPerQ}
-                onChange={(e) => setHamaliPerQ(Number(e.target.value))}
-                className="w-full rounded-lg border border-stone-300 px-2.5 py-2 font-mono tabular-nums"
+                value={loadingPerQ}
+                onChange={(e) => setLoadingPerQ(Math.max(0, Number(e.target.value)))}
+                className="w-full rounded-lg border border-stone-300 px-2.5 py-1.5 font-mono tabular-nums"
               />
             </label>
             <label className="space-y-1">
-              <span className="text-stone-500">Mandi Freight (₹)</span>
+              <span className="text-stone-500">Mandi Transport (₹)</span>
               <input
                 type="number"
                 min={0}
                 value={mandiTransportRs}
-                onChange={(e) => setMandiTransportRs(Number(e.target.value))}
-                className="w-full rounded-lg border border-stone-300 px-2.5 py-2 font-mono tabular-nums"
+                onChange={(e) => setMandiTransportRs(Math.max(0, Number(e.target.value)))}
+                className="w-full rounded-lg border border-stone-300 px-2.5 py-1.5 font-mono tabular-nums"
               />
             </label>
             <label className="space-y-1">
-              <span className="text-stone-500">Direct Premium (%)</span>
-              <input
-                type="number"
-                step="0.5"
-                value={directPremiumPct}
-                onChange={(e) => setDirectPremiumPct(Number(e.target.value))}
-                className="w-full rounded-lg border border-stone-300 px-2.5 py-2 font-mono tabular-nums"
-              />
-            </label>
-            <label className="space-y-1">
-              <span className="text-stone-500">Direct Freight (₹)</span>
+              <span className="text-stone-500">Direct Transport (₹)</span>
               <input
                 type="number"
                 min={0}
                 value={directTransportRs}
-                onChange={(e) => setDirectTransportRs(Number(e.target.value))}
-                className="w-full rounded-lg border border-stone-300 px-2.5 py-2 font-mono tabular-nums"
+                onChange={(e) => setDirectTransportRs(Math.max(0, Number(e.target.value)))}
+                className="w-full rounded-lg border border-stone-300 px-2.5 py-1.5 font-mono tabular-nums"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-stone-500">Packaging &amp; Storage (₹)</span>
+              <input
+                type="number"
+                min={0}
+                value={packagingRs + storageFeeRs}
+                onChange={(e) => {
+                  setPackagingRs(Math.max(0, Number(e.target.value)));
+                  setStorageFeeRs(0);
+                }}
+                className="w-full rounded-lg border border-stone-300 px-2.5 py-1.5 font-mono tabular-nums"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-stone-500">Other + Cultivation (₹)</span>
+              <input
+                type="number"
+                min={0}
+                value={cultivationCostRs + otherExpenseRs}
+                onChange={(e) => {
+                  setCultivationCostRs(Math.max(0, Number(e.target.value)));
+                  setOtherExpenseRs(0);
+                }}
+                className="w-full rounded-lg border border-stone-300 px-2.5 py-1.5 font-mono tabular-nums"
               />
             </label>
           </div>
 
-          <div className="grid grid-cols-3 gap-3 pt-3 border-t border-stone-100 font-mono tabular-nums">
-            <div className="p-3 rounded-lg bg-[#F6F8F6]">
+          <div className="grid grid-cols-3 gap-2.5 pt-3 border-t border-stone-100 font-mono tabular-nums text-xs">
+            <div className="p-3 rounded-lg bg-[#F6F8F6] space-y-0.5">
               <div className="font-sans text-[11px] text-stone-500">Intermediary Net</div>
-              <div className="text-base font-bold text-stone-900 mt-0.5">
+              <div className="text-base font-bold text-stone-900">
                 ₹{profitComparison.netMandi.toLocaleString('en-IN')}
               </div>
               <div className="font-sans text-[10px] text-stone-500">
-                Fee ₹{(profitComparison.commissionRs + profitComparison.hamaliRs).toLocaleString('en-IN')}
+                Gross ₹{profitComparison.grossMandi.toLocaleString('en-IN')} · Exp ₹{profitComparison.totalMandiExpenses.toLocaleString('en-IN')}
+              </div>
+              <div className="font-sans text-[10px] font-semibold text-stone-700">
+                Final Profit: ₹{profitComparison.finalMandiProfit.toLocaleString('en-IN')}
               </div>
             </div>
-            <div className="p-3 rounded-lg bg-emerald-50">
+            <div className="p-3 rounded-lg bg-emerald-50 space-y-0.5">
               <div className="font-sans text-[11px] text-emerald-800">Direct-to-Industry</div>
-              <div className="text-base font-bold text-emerald-950 mt-0.5">
+              <div className="text-base font-bold text-emerald-950">
                 ₹{profitComparison.netDirect.toLocaleString('en-IN')}
               </div>
               <div className="font-sans text-[10px] text-emerald-700">
-                @ ₹{profitComparison.directUnitPrice.toLocaleString('en-IN')}/q
+                Gross ₹{profitComparison.grossDirect.toLocaleString('en-IN')} · Exp ₹{profitComparison.totalDirectExpenses.toLocaleString('en-IN')}
+              </div>
+              <div className="font-sans text-[10px] font-semibold text-emerald-900">
+                Final Profit: ₹{profitComparison.finalDirectProfit.toLocaleString('en-IN')}
               </div>
             </div>
-            <div className="p-3 rounded-lg bg-amber-50">
-              <div className="font-sans text-[11px] text-amber-900">Net Gain</div>
+            <div className="p-3 rounded-lg bg-amber-50 space-y-0.5">
+              <div className="font-sans text-[11px] text-amber-900">Difference</div>
               <div
-                className={`text-base font-bold mt-0.5 ${
+                className={`text-base font-bold ${
                   profitComparison.extraProfit >= 0 ? 'text-emerald-800' : 'text-rose-700'
                 }`}
               >
                 {profitComparison.extraProfit >= 0 ? '+' : ''}₹{profitComparison.extraProfit.toLocaleString('en-IN')}
               </div>
-              <div className="font-sans text-[10px] text-amber-800">Direct advantage</div>
+              <div className="font-sans text-[10px] font-semibold text-amber-950">
+                Recommended: {profitComparison.recommendedChannel}
+              </div>
             </div>
           </div>
         </div>
@@ -559,7 +637,24 @@ export const SellSection: React.FC<SellSectionProps> = ({
           </div>
 
           <div className="p-3 rounded-lg bg-amber-50 border border-amber-300 text-xs text-amber-950 leading-relaxed flex flex-col gap-1.5">
-            <strong>Status: Prepared, NOT submitted</strong>
+            <div className="flex items-center justify-between gap-2">
+              <strong>Status: Prepared, NOT submitted</strong>
+              <button
+                type="button"
+                onClick={() =>
+                  speakBilingual(
+                    lang === 'te'
+                      ? `${commodity.teluguName} పంట బీమా అంచనా సిద్ధమైంది. ${areaAcres} ఎకరాలకు బీమా మొత్తం ₹${sumInsuredRs}, రైతు వాటా ప్రీమియం ₹${farmerPremiumRs}. ఇది ఇంకా సమర్పించబడలేదు; అధికారిక PMFBY పోర్టల్‌లో పూర్తి చేయండి.`
+                      : `Your PMFBY details for ${commodity.name} over ${areaAcres} acres are prepared. Estimated sum insured is ₹${sumInsuredRs}, farmer premium share is ₹${farmerPremiumRs} at ${pmfbyRatePct} percent. Your application is NOT yet submitted; please proceed to the official pmfby.gov.in portal.`,
+                    lang
+                  )
+                }
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white border border-amber-300 text-amber-950 font-semibold cursor-pointer"
+              >
+                <Volume2 className="w-3 h-3 text-[#0F5132]" />
+                {lang === 'te' ? 'తెలుగులో వినండి' : 'Read Aloud'}
+              </button>
+            </div>
             <span>{t(lang, 'pmfbyNotice')}</span>
             <a
               href="https://pmfby.gov.in/"
@@ -567,7 +662,7 @@ export const SellSection: React.FC<SellSectionProps> = ({
               rel="noopener noreferrer"
               className="inline-flex items-center gap-1 font-semibold text-[#0F5132] hover:underline w-fit"
             >
-              Open official pmfby.gov.in portal
+              Proceed to Official PMFBY Portal (pmfby.gov.in)
               <ExternalLink className="w-3.5 h-3.5" />
             </a>
           </div>
@@ -656,8 +751,33 @@ export const SellSection: React.FC<SellSectionProps> = ({
               ))}
             </div>
           )}
+
+          {/* Eligibility, Document Checklist & 4-Step Claim Guidance (Module 13) */}
+          <div className="rounded-lg bg-[#F6F8F6] border border-stone-200 p-3 space-y-2 text-[11px] text-stone-700">
+            <div>
+              <strong className="text-stone-900">Eligibility:</strong> Loanee &amp; non-loanee farmers (owners, tenant farmers, sharecroppers) growing state-notified crops before the seasonal cut-off date.
+            </div>
+            <div>
+              <strong className="text-stone-900">Required Documents:</strong> Land record / Pattadar Passbook (or lease agreement), Aadhaar card, Bank passbook, and Sowing certificate (kept off this app for DPDP privacy; submit only on official portal).
+            </div>
+            <div>
+              <strong className="text-stone-900">4-Step Claim Procedure:</strong> (1) Report localized crop loss within <strong>72 hours</strong> via Krishi Rakshak Helpline <strong>14447</strong> or pmfby.gov.in; (2) Joint field survey by insurer &amp; local agriculture officer; (3) Yield/loss assessment; (4) Direct Benefit Transfer (DBT) to Aadhaar-seeded bank account.
+            </div>
+          </div>
         </div>
       </div>
+
+      {/* Verified Farmer-to-Industry Buyer Marketplace & Admin Verification Hub (FR4 & FR5) */}
+      <BuyerMarketplacePanel
+        lang={lang}
+        role={role}
+        onRoleChange={onRoleChange}
+        stateName={stateName}
+        district={district}
+        commodity={commodity}
+        latestPrice={latestPrice}
+        farmerListings={listings}
+      />
 
       {/* Per-Acre Cultivation ROI & KCC 3% Interest Subvention Calculator */}
       <FarmFinancePanel lang={lang} commodity={commodity} latestPrice={latestPrice} />

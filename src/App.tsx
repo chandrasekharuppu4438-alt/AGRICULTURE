@@ -11,6 +11,7 @@ import {
   Printer,
   Search,
   Shield,
+  ShieldCheck,
   ShoppingBag,
   Sparkles,
   Sprout,
@@ -68,6 +69,7 @@ import { MarketSection, MarketSubMode } from './components/MarketSection';
 import { AiLabSection, AiLabSubMode } from './components/AiLabSection';
 import { HealthSection } from './components/HealthSection';
 import { SellSection } from './components/SellSection';
+import { WorkspaceRole } from './components/BuyerMarketplacePanel';
 import { BiStudioSection } from './components/BiStudioSection';
 import { SecurityLabSection } from './components/SecurityLabSection';
 import { SecurityLockdownOverlay } from './components/SecurityLockdownOverlay';
@@ -93,6 +95,24 @@ function AgriMarketApp() {
   const [chatbotQueuedPrompt, setChatbotQueuedPrompt] = useState<string | null>(null);
   const [chatbotBiContext, setChatbotBiContext] = useState<Record<string, unknown> | null>(null);
   const [commandOpen, setCommandOpen] = useState(false);
+  const [workspaceRole, setWorkspaceRole] = useState<WorkspaceRole>('farmer');
+  const [dpdpConsentAt, setDpdpConsentAt] = useState<string | null>(() => {
+    try {
+      return window.localStorage.getItem('agrimarket_dpdp_consent_v1');
+    } catch {
+      return null;
+    }
+  });
+
+  const handleAcceptDpdp = () => {
+    const stamp = new Date().toISOString();
+    setDpdpConsentAt(stamp);
+    try {
+      window.localStorage.setItem('agrimarket_dpdp_consent_v1', stamp);
+    } catch {
+      // Ignore storage quota errors
+    }
+  };
 
   // Strict AP / Telangana Scope State
   const [stateName, setStateName] = useState<StateName>('Andhra Pradesh');
@@ -524,8 +544,38 @@ function AgriMarketApp() {
             })}
           </nav>
 
-          {/* Language Switcher + Account Box */}
+          {/* Role Switcher, Language Switcher + Account Box */}
           <div className="p-4 border-t border-stone-200 space-y-3">
+            <div className="space-y-1">
+              <div className="text-[10px] font-semibold uppercase tracking-wider text-stone-400">
+                {lang === 'te' ? 'పాత్ర (Role)' : 'Workspace Role (FR1)'}
+              </div>
+              <div className="grid grid-cols-3 p-1 rounded-lg bg-stone-100 border border-stone-200 text-[11px]">
+                {(['farmer', 'buyer', 'admin'] as WorkspaceRole[]).map((r) => (
+                  <button
+                    key={r}
+                    type="button"
+                    onClick={() => setWorkspaceRole(r)}
+                    className={`py-1 rounded-md font-semibold transition-colors cursor-pointer ${
+                      workspaceRole === r ? 'bg-white text-[#0F5132] shadow-xs' : 'text-stone-600'
+                    }`}
+                  >
+                    {r === 'farmer'
+                      ? lang === 'te'
+                        ? 'రైతు'
+                        : 'Farmer'
+                      : r === 'buyer'
+                        ? lang === 'te'
+                          ? 'కొనుగోలు'
+                          : 'Buyer'
+                        : lang === 'te'
+                          ? 'అడ్మిన్'
+                          : 'Admin'}
+                  </button>
+                ))}
+              </div>
+            </div>
+
             <div className="grid grid-cols-2 p-1 rounded-lg bg-stone-100 border border-stone-200 text-xs">
               <button
                 type="button"
@@ -715,6 +765,32 @@ function AgriMarketApp() {
           {/* Main Section Canvas */}
           <main className="flex-1 px-4 sm:px-6 lg:px-8 py-6">
             <div className="max-w-[1320px] mx-auto space-y-6">
+              {/* Bilingual DPDP Act 2023 Data Privacy & Consent Notice */}
+              {!dpdpConsentAt && (
+                <div className="rounded-2xl bg-white border border-emerald-200 p-4 flex flex-col md:flex-row md:items-center justify-between gap-3 print:hidden">
+                  <div className="flex items-start gap-3">
+                    <ShieldCheck className="w-5 h-5 text-[#0F5132] shrink-0 mt-0.5" />
+                    <div className="text-xs text-stone-700 leading-relaxed">
+                      <span className="font-bold text-stone-900">
+                        {lang === 'te'
+                          ? 'DPDP చట్టం 2023 గోప్యతా సమ్మతి: '
+                          : 'DPDP Act 2023 Data Privacy Consent: '}
+                      </span>
+                      {lang === 'te'
+                        ? 'ఈ ప్లాట్‌ఫారమ్ అవసరమైన పంట, మండి మరియు మట్టి వివరాలను మాత్రమే సేకరిస్తుంది. ఆధార్ లేదా బ్యాంకు వివరాలు సేకరించబడవు. మీరు మీ సేవ్ చేసిన రికార్డులను ఎప్పుడైనా తొలగించవచ్చు.'
+                        : 'We collect only essential crop, market, and soil advisory details. No Aadhaar or bank account details are collected, and you can delete your saved records at any time.'}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleAcceptDpdp}
+                    className="px-4 py-2 rounded-xl bg-[#0F5132] hover:bg-[#0B3D25] text-white text-xs font-semibold shrink-0 cursor-pointer"
+                  >
+                    {lang === 'te' ? 'సమ్మతించు (Accept)' : 'Accept & Continue'}
+                  </button>
+                </div>
+              )}
+
               <AnimatePresence mode="wait">
                 {activeTab === 'overview' && (
                   <OverviewSection
@@ -884,6 +960,8 @@ function AgriMarketApp() {
                   <SellSection
                     key="sell"
                     lang={lang}
+                    role={workspaceRole}
+                    onRoleChange={setWorkspaceRole}
                     stateName={stateName}
                     district={activeDistrict}
                     mandi={mandi}
