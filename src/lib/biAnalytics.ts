@@ -7,6 +7,11 @@ import {
   StateName,
 } from '../data/masterData';
 import { buildReferenceSeries, computeFiveYearAnalysis } from './analyticsEngine';
+import type { VerifiedAgmarknetRow } from './liveApi';
+import type {
+  CommodityProcurementSummary,
+  DistrictProcurementSummary,
+} from './procurementTypes';
 
 export interface BiSlicerFilters {
   state: 'ALL' | StateName;
@@ -31,6 +36,7 @@ export interface BiYardFactRow {
   arrivalsTonnes: number;
   turnoverLakhs: number; // arrivals (tonnes) * 10 quintals/t * price / 100,000
   change7dPct: number;
+  yoyPct: number;
   cagr5yPct: number;
   cvPct: number;
   holdoutSmape: number;
@@ -140,6 +146,10 @@ export function getBiFactCube(yearFilter: 'ALL' | number): BiYardFactRow[] {
         const change7dPct = Number(
           (((last.modalPrice - prev7.modalPrice) / Math.max(1, prev7.modalPrice)) * 100).toFixed(1)
         );
+        const prev365 = series[Math.max(0, series.length - 366)];
+        const yoyPct = Number(
+          (((last.modalPrice - prev365.modalPrice) / Math.max(1, prev365.modalPrice)) * 100).toFixed(1)
+        );
 
         // Compute fast 5Y CAGR, CV, and monthly index directly without full holdout overhead per yard-crop
         // (we use full computeFiveYearAnalysis for the primary district yard only, and reuse seasonal ratios across sibling yards in same district)
@@ -207,6 +217,7 @@ export function getBiFactCube(yearFilter: 'ALL' | number): BiYardFactRow[] {
           arrivalsTonnes: avgArrivals,
           turnoverLakhs,
           change7dPct,
+          yoyPct,
           cagr5yPct,
           cvPct,
           holdoutSmape,
@@ -479,7 +490,7 @@ export function computeBiExecutiveSummary(filters: BiSlicerFilters): BiExecutive
 
 export function buildBiSnapshotCsv(rows: BiYardFactRow[]): string {
   const header =
-    'state,district,mandi,commodity,category,season,modal_price_rs_q,arrivals_tonnes,est_turnover_lakhs,change_7d_pct,cagr_5y_pct,cv_pct,est_smape_pct';
+    'state,district,mandi,commodity,category,season,modal_price_rs_q,arrivals_tonnes,est_turnover_lakhs,change_7d_pct,yoy_pct,cagr_5y_pct,cv_pct,est_smape_pct';
   const lines = rows.map((r) =>
     [
       `"${r.state}"`,
@@ -492,12 +503,220 @@ export function buildBiSnapshotCsv(rows: BiYardFactRow[]): string {
       r.arrivalsTonnes,
       r.turnoverLakhs,
       r.change7dPct,
+      r.yoyPct,
       r.cagr5yPct,
       r.cvPct,
       r.holdoutSmape,
     ].join(',')
   );
   return [header, ...lines].join('\n');
+}
+
+export interface BiWaterfallStep {
+  step: string;
+  base: number;
+  delta: number;
+  displayValue: number;
+  fill: string;
+}
+
+export interface BiArbitrageWaterfall {
+  commodityName: string;
+  sourceMandi: string;
+  targetMandi: string;
+  netMarginRsQ: number;
+  steps: BiWaterfallStep[];
+}
+
+export function computeArbitrageWaterfall(
+  rows: BiYardFactRow[],
+  selectedCommodityId: string | null
+): BiArbitrageWaterfall | null {
+  if (rows.length === 0) return null;
+  const byComm = new Map<string, BiYardFactRow[]>();
+  for (const r of rows) {
+    if (selectedCommodityId && r.commodityId !== selectedCommodityId) continue;
+    const arr = byComm.get(r.commodityId) || [];
+    arr.push(r);
+    byComm.set(r.commodityId, arr);
+  }
+
+  let bestPair: {
+    commodityName: string;
+    low: BiYardFactRow;
+    high: BiYardFactRow;
+    spread: number;
+  } | null = null;
+
+  for (const list of byComm.values()) {
+    if (list.length < 2) continue;
+    let low = list[0];
+    let high = list[0];
+    for (const r of list) {
+      if (r.modalPrice < low.modalPrice) low = r;
+      if (r.modalPrice > high.modalPrice) high = r;
+    }
+    const spread = high.modalPrice - low.modalPrice;
+    if (!bestPair || spread > bestPair.spread) {
+      bestPair = { commodityName: low.commodityName, low, high, spread };
+    }
+  }
+
+  if (!bestPair || bestPair.spread <= 0) return null;
+  const logisticsRsQ =
+    bestPair.low.state === bestPair.high.state
+      ? Math.min(Math.round(bestPair.spread * 0.35), 140)
+      : Math.min(Math.round(bestPair.spread * 0.45), 240);
+  const netMarginRsQ = Math.max(0, bestPair.spread - logisticsRsQ);
+
+  return {
+    commodityName: bestPair.commodityName,
+    sourceMandi: `${bestPair.low.mandi} (${bestPair.low.district})`,
+    targetMandi: `${bestPair.high.mandi} (${bestPair.high.district})`,
+    netMarginRsQ,
+    steps: [
+      {
+        step: 'Source Yard',
+        base: 0,
+        delta: bestPair.low.modalPrice,
+        displayValue: bestPair.low.modalPrice,
+        fill: '#475569',
+      },
+      {
+        step: 'Gross Spread',
+        base: bestPair.low.modalPrice,
+        delta: bestPair.spread,
+        displayValue: bestPair.spread,
+        fill: '#0F5132',
+      },
+      {
+        step: 'Est. Logistics',
+        base: bestPair.high.modalPrice - logisticsRsQ,
+        delta: logisticsRsQ,
+        displayValue: -logisticsRsQ,
+        fill: '#B45309',
+      },
+      {
+        step: 'Net Margin',
+        base: 0,
+        delta: bestPair.low.modalPrice + netMarginRsQ,
+        displayValue: netMarginRsQ,
+        fill: '#0284C7',
+      },
+    ],
+  };
+}
+
+export interface BiLiveVarianceRow {
+  commodity: string;
+  district: string;
+  market: string;
+  liveModalPrice: number;
+  ref5yModalPrice: number;
+  varianceRsQ: number;
+  variancePct: number;
+  arrivalDate: string;
+  sourceLabel: 'LIVE' | 'CACHED';
+}
+
+export function buildLiveVarianceRows(
+  factRows: BiYardFactRow[],
+  liveRecords: VerifiedAgmarknetRow[],
+  isCachedFallback: boolean
+): BiLiveVarianceRow[] {
+  if (!liveRecords.length || !factRows.length) return [];
+  const out: BiLiveVarianceRow[] = [];
+  const seen = new Set<string>();
+
+  for (const rec of liveRecords) {
+    const canonDist = (rec.canonicalDistrict || rec.district || '').trim().toLowerCase();
+    const canonComm = (rec.canonicalCommodity || rec.commodity || '').trim().toLowerCase();
+    if (!canonDist || !canonComm || !Number.isFinite(rec.modalPrice) || rec.modalPrice <= 0) {
+      continue;
+    }
+
+    const match = factRows.find(
+      (f) =>
+        f.district.toLowerCase() === canonDist &&
+        (f.commodityName.toLowerCase() === canonComm || f.commodityId.toLowerCase() === canonComm)
+    );
+    if (!match) continue;
+
+    const key = `${match.district}|${match.commodityId}|${rec.market}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    const varianceRsQ = Math.round(rec.modalPrice - match.modalPrice);
+    const variancePct = Number(
+      (((rec.modalPrice - match.modalPrice) / Math.max(1, match.modalPrice)) * 100).toFixed(1)
+    );
+    out.push({
+      commodity: match.commodityName,
+      district: match.district,
+      market: rec.market,
+      liveModalPrice: Math.round(rec.modalPrice),
+      ref5yModalPrice: match.modalPrice,
+      varianceRsQ,
+      variancePct,
+      arrivalDate: rec.arrivalDate || rec.date || '',
+      sourceLabel: isCachedFallback ? 'CACHED' : 'LIVE',
+    });
+  }
+
+  return out.sort((a, b) => Math.abs(b.variancePct) - Math.abs(a.variancePct)).slice(0, 12);
+}
+
+export function buildPowerBiStarSchemaJson(
+  summary: BiExecutiveSummary,
+  procurementDistricts: DistrictProcurementSummary[],
+  procurementCommodities: CommodityProcurementSummary[]
+): string {
+  const dimDistrict = DISTRICTS.map((d) => ({
+    districtKey: d.name.toUpperCase(),
+    districtName: d.name,
+    teluguName: d.teluguName,
+    state: d.state,
+    lat: d.lat,
+    lon: d.lon,
+    mandiCount: d.mandis.length,
+  }));
+
+  const dimCommodity = COMMODITIES.map((c) => ({
+    commodityKey: c.id,
+    commodityName: c.name,
+    teluguName: c.teluguName,
+    category: c.category,
+    season: c.season,
+  }));
+
+  const factMarketPrices = summary.factRows.map((r) => ({
+    districtKey: r.district.toUpperCase(),
+    commodityKey: r.commodityId,
+    mandi: r.mandi,
+    modalPriceRsQ: r.modalPrice,
+    arrivalsTonnes: r.arrivalsTonnes,
+    turnoverLakhs: r.turnoverLakhs,
+    change7dPct: r.change7dPct,
+    yoyPct: r.yoyPct,
+    cagr5yPct: r.cagr5yPct,
+    cvPct: r.cvPct,
+    source: 'REF_5Y',
+  }));
+
+  return JSON.stringify(
+    {
+      schemaVersion: '2.0',
+      generatedAtUtc: new Date().toISOString(),
+      model: 'AgriMarket_PowerBI_StarSchema',
+      DimDistrict: dimDistrict,
+      DimCommodity: dimCommodity,
+      FactMarketPrices: factMarketPrices,
+      FactProcurementDistricts: procurementDistricts,
+      FactProcurementCommodities: procurementCommodities,
+    },
+    null,
+    2
+  );
 }
 
 export { MONTH_LABELS_EN, computeFiveYearAnalysis };

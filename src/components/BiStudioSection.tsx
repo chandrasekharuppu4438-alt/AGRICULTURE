@@ -1,9 +1,10 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { motion } from 'motion/react';
 import {
   Bar,
   BarChart,
   CartesianGrid,
+  Cell,
   Legend,
   PolarAngleAxis,
   PolarGrid,
@@ -23,7 +24,9 @@ import {
 import {
   ArrowDownUp,
   Download,
+  FileJson,
   Filter,
+  Printer,
   RotateCcw,
   Search,
   Sparkles,
@@ -41,8 +44,21 @@ import {
   BiSlicerFilters,
   BiYardFactRow,
   buildBiSnapshotCsv,
+  buildLiveVarianceRows,
+  buildPowerBiStarSchemaJson,
+  computeArbitrageWaterfall,
   computeBiExecutiveSummary,
 } from '../lib/biAnalytics';
+import {
+  AgmarknetSyncResponse,
+  fetchAgmarknetSync,
+  fetchProcurementCommodities,
+  fetchProcurementDistricts,
+} from '../lib/liveApi';
+import type {
+  CommodityProcurementSummary,
+  DistrictProcurementSummary,
+} from '../lib/procurementTypes';
 
 interface BiStudioSectionProps {
   lang: Lang;
@@ -64,7 +80,7 @@ const CATEGORIES: ('ALL' | CommodityCategory)[] = [
 
 const YEARS: ('ALL' | number)[] = ['ALL', 2021, 2022, 2023, 2024, 2025, 2026];
 
-type SortKey = 'turnoverLakhs' | 'modalPrice' | 'arrivalsTonnes' | 'change7dPct' | 'cagr5yPct';
+type SortKey = 'turnoverLakhs' | 'modalPrice' | 'arrivalsTonnes' | 'change7dPct' | 'yoyPct' | 'cagr5yPct';
 
 // Mini crisp inline SVG sparkline for PowerBI drill-down table
 const MiniSparkline: React.FC<{ data: number[]; positive: boolean }> = ({ data, positive }) => {
@@ -214,8 +230,51 @@ export const BiStudioSection: React.FC<BiStudioSectionProps> = ({
   const [sortBy, setSortBy] = useState<SortKey>('turnoverLakhs');
   const [sortDesc, setSortDesc] = useState(true);
   const [exportMsg, setExportMsg] = useState<string | null>(null);
+  const [procurementDistricts, setProcurementDistricts] = useState<DistrictProcurementSummary[]>([]);
+  const [procurementCommodities, setProcurementCommodities] = useState<CommodityProcurementSummary[]>([]);
+  const [agmarknetSync, setAgmarknetSync] = useState<AgmarknetSyncResponse | null>(null);
+  const [liveLoading, setLiveLoading] = useState(false);
 
   const summary = useMemo(() => computeBiExecutiveSummary(filters), [filters]);
+  const waterfall = useMemo(
+    () => computeArbitrageWaterfall(summary.factRows, filters.selectedCommodityId),
+    [summary.factRows, filters.selectedCommodityId]
+  );
+  const liveVarianceRows = useMemo(
+    () =>
+      buildLiveVarianceRows(
+        summary.factRows,
+        agmarknetSync?.stateSampleRecords || agmarknetSync?.matchedRecords || [],
+        Boolean(agmarknetSync?.stale || agmarknetSync?.fallbackUsed)
+      ),
+    [summary.factRows, agmarknetSync]
+  );
+
+  useEffect(() => {
+    let active = true;
+    setLiveLoading(true);
+    const targetState: StateName =
+      filters.state === 'Telangana' ? 'Telangana' : 'Andhra Pradesh';
+
+    Promise.allSettled([
+      fetchProcurementDistricts(),
+      fetchProcurementCommodities(),
+      fetchAgmarknetSync(targetState, '', ''),
+    ])
+      .then(([distRes, commRes, agmRes]) => {
+        if (!active) return;
+        if (distRes.status === 'fulfilled') setProcurementDistricts(distRes.value.districts || []);
+        if (commRes.status === 'fulfilled') setProcurementCommodities(commRes.value.commodities || []);
+        if (agmRes.status === 'fulfilled') setAgmarknetSync(agmRes.value);
+      })
+      .finally(() => {
+        if (active) setLiveLoading(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [filters.state]);
 
   const hasActiveFilter =
     filters.state !== 'ALL' ||
@@ -289,6 +348,25 @@ export const BiStudioSection: React.FC<BiStudioSectionProps> = ({
     setTimeout(() => setExportMsg(null), 4000);
   };
 
+  const handleExportStarSchema = () => {
+    const json = buildPowerBiStarSchemaJson(summary, procurementDistricts, procurementCommodities);
+    const blob = new Blob([json], { type: 'application/json;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `agrimarket_powerbi_star_schema_${filters.state.toLowerCase().replace(/\s+/g, '_')}.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    setExportMsg('Exported Power BI Star-Schema JSON (DimDistrict, DimCommodity, FactMarketPrices, FactProcurement).');
+    setTimeout(() => setExportMsg(null), 4000);
+  };
+
+  const handlePrintPdf = () => {
+    window.print();
+  };
+
   const monthLabels = lang === 'te' ? MONTH_LABELS_TE : MONTH_LABELS_EN;
 
   return (
@@ -339,6 +417,22 @@ export const BiStudioSection: React.FC<BiStudioSectionProps> = ({
             >
               <Download className="w-3.5 h-3.5" />
               Export BI CSV
+            </button>
+            <button
+              type="button"
+              onClick={handleExportStarSchema}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-stone-300 bg-white hover:bg-stone-50 text-stone-800 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <FileJson className="w-3.5 h-3.5" />
+              Star-Schema JSON
+            </button>
+            <button
+              type="button"
+              onClick={handlePrintPdf}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-stone-300 bg-white hover:bg-stone-50 text-stone-800 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer print:hidden"
+            >
+              <Printer className="w-3.5 h-3.5" />
+              Print / PDF
             </button>
           </div>
         </div>
@@ -764,6 +858,153 @@ export const BiStudioSection: React.FC<BiStudioSectionProps> = ({
         </div>
       </div>
 
+      {/* Visual Row 3B: Arbitrage Waterfall + Live AGMARKNET Variance + APMARKFED Procurement Overlay */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        {/* Feature 3: Arbitrage Margin Waterfall */}
+        <div className="bg-white border border-stone-200 rounded-xl p-5 md:p-6 space-y-3">
+          <div>
+            <h2 className="text-sm font-bold font-display text-stone-900">
+              Arbitrage Profit Waterfall ({waterfall?.commodityName || 'N/A'})
+            </h2>
+            <p className="text-xs text-stone-500">
+              {waterfall
+                ? `${waterfall.sourceMandi} → ${waterfall.targetMandi} · Est. Net Margin ₹${waterfall.netMarginRsQ}/q`
+                : 'Select a commodity with multiple yards to inspect spread & logistics waterfall'}
+            </p>
+          </div>
+          <div className="h-[240px]">
+            {waterfall ? (
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={waterfall.steps} margin={{ top: 10, right: 12, left: 0, bottom: 4 }}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="#E7E5E4" vertical={false} />
+                  <XAxis dataKey="step" tick={{ fontSize: 11, fill: '#57534E' }} />
+                  <YAxis tick={{ fontSize: 10, fill: '#78716C' }} tickFormatter={(v) => `₹${v}`} />
+                  <Tooltip
+                    formatter={(val, name) =>
+                      name === 'base'
+                        ? [null, '']
+                        : [`₹${Number(val ?? 0).toLocaleString('en-IN')}/q`, 'Step Value']
+                    }
+                  />
+                  <Bar dataKey="base" stackId="wf" fill="transparent" isAnimationActive={false} />
+                  <Bar dataKey="delta" stackId="wf" radius={[4, 4, 0, 0]}>
+                    {waterfall.steps.map((s) => (
+                      <Cell key={s.step} fill={s.fill} />
+                    ))}
+                  </Bar>
+                </BarChart>
+              </ResponsiveContainer>
+            ) : (
+              <div className="h-full flex items-center justify-center text-xs text-stone-400">
+                No multi-yard arbitrage spread in current filter.
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Feature 2: Live AGMARKNET vs REF 5Y Baseline Variance */}
+        <div className="bg-white border border-stone-200 rounded-xl p-5 md:p-6 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-bold font-display text-stone-900">
+                Live AGMARKNET vs. REF 5Y Variance
+              </h2>
+              <p className="text-xs text-stone-500">
+                Compares official AGMARKNET modal prices against REF 5Y baseline by district &amp; crop
+              </p>
+            </div>
+            {agmarknetSync && (
+              <span
+                className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold ${
+                  agmarknetSync.stale || agmarknetSync.fallbackUsed
+                    ? 'bg-amber-100 text-amber-900 border border-amber-300'
+                    : 'bg-emerald-100 text-emerald-900 border border-emerald-300'
+                }`}
+              >
+                {agmarknetSync.stale || agmarknetSync.fallbackUsed
+                  ? 'CACHED FIRESTORE FALLBACK · NOT LIVE'
+                  : 'LIVE DATA_GOV_AGMARKNET'}
+              </span>
+            )}
+          </div>
+          <div className="h-[240px]">
+            {liveLoading ? (
+              <div className="h-full flex items-center justify-center text-xs text-stone-500">
+                Loading live AGMARKNET comparison…
+              </div>
+            ) : liveVarianceRows.length > 0 ? (
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={liveVarianceRows.slice(0, 6)} margin={{ top: 10, right: 12, left: 0, bottom: 4 }}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="#E7E5E4" vertical={false} />
+                  <XAxis dataKey="commodity" tick={{ fontSize: 10, fill: '#57534E' }} />
+                  <YAxis tick={{ fontSize: 10, fill: '#78716C' }} tickFormatter={(v) => `₹${v}`} />
+                  <Tooltip />
+                  <Legend wrapperStyle={{ fontSize: 11 }} />
+                  <Bar dataKey="liveModalPrice" name="AGMARKNET ₹/q" fill="#0F5132" radius={[4, 4, 0, 0]} />
+                  <Bar dataKey="ref5yModalPrice" name="REF 5Y ₹/q" fill="#94A3B8" radius={[4, 4, 0, 0]} />
+                </BarChart>
+              </ResponsiveContainer>
+            ) : (
+              <div className="h-full flex items-center justify-center text-xs text-stone-500 text-center px-4">
+                Live AGMARKNET records did not match the current slicer subset (or upstream feed is unavailable).
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Feature 1: APMARKFED Official Procurement vs Mandi Price Overlay */}
+      <div className="bg-white border border-stone-200 rounded-xl p-5 md:p-6 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-bold font-display text-stone-900">
+              APMARKFED Procurement Implied Rate vs. Mandi Modal Price (Top Districts)
+            </h2>
+            <p className="text-xs text-stone-500">
+              Official Season-wise APMARKFED dataset (97 records, 17 districts) compared against REF 5Y district average modal prices
+            </p>
+          </div>
+          <span className="px-2 py-0.5 rounded-full bg-stone-100 text-stone-700 text-[10px] font-mono">
+            OFFICIAL APMARKFED + REF 5Y
+          </span>
+        </div>
+        <div className="h-[240px]">
+          {procurementDistricts.length > 0 ? (
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart
+                data={procurementDistricts.slice(0, 8).map((d) => {
+                  const mandiMatch = summary.factRows.filter(
+                    (f) => f.district.toLowerCase() === d.district.toLowerCase()
+                  );
+                  const mandiAvg = mandiMatch.length
+                    ? Math.round(mandiMatch.reduce((s, x) => s + x.modalPrice, 0) / mandiMatch.length)
+                    : 0;
+                  const impliedRate = d.qty > 0 ? Math.round(d.amountRs / d.qty) : 0;
+                  return {
+                    district: d.district,
+                    apmarkfedImpliedRs: impliedRate,
+                    mandiRefAvgRsQ: mandiAvg,
+                  };
+                })}
+                margin={{ top: 10, right: 12, left: 0, bottom: 4 }}
+              >
+                <CartesianGrid strokeDasharray="3 3" stroke="#E7E5E4" vertical={false} />
+                <XAxis dataKey="district" tick={{ fontSize: 10, fill: '#57534E' }} />
+                <YAxis tick={{ fontSize: 10, fill: '#78716C' }} tickFormatter={(v) => `₹${v}`} />
+                <Tooltip />
+                <Legend wrapperStyle={{ fontSize: 11 }} />
+                <Bar dataKey="apmarkfedImpliedRs" name="APMARKFED Implied ₹/unit" fill="#B45309" radius={[4, 4, 0, 0]} />
+                <Bar dataKey="mandiRefAvgRsQ" name="Mandi REF 5Y Avg ₹/q" fill="#0F5132" radius={[4, 4, 0, 0]} />
+              </BarChart>
+            </ResponsiveContainer>
+          ) : (
+            <div className="h-full flex items-center justify-center text-xs text-stone-500">
+              Loading APMARKFED district procurement overlay…
+            </div>
+          )}
+        </div>
+      </div>
+
       {/* Visual Row 4: Interactive Yard Drill-Down Table with Sparklines */}
       <div className="bg-white border border-stone-200 rounded-xl p-5 md:p-6 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -832,6 +1073,15 @@ export const BiStudioSection: React.FC<BiStudioSectionProps> = ({
                 <th className="py-2.5 text-right font-medium">
                   <button
                     type="button"
+                    onClick={() => handleSort('yoyPct')}
+                    className="inline-flex items-center gap-1 hover:text-stone-900 cursor-pointer"
+                  >
+                    YoY Δ <ArrowDownUp className="w-3 h-3" />
+                  </button>
+                </th>
+                <th className="py-2.5 text-right font-medium">
+                  <button
+                    type="button"
                     onClick={() => handleSort('cagr5yPct')}
                     className="inline-flex items-center gap-1 hover:text-stone-900 cursor-pointer"
                   >
@@ -869,6 +1119,14 @@ export const BiStudioSection: React.FC<BiStudioSectionProps> = ({
                   >
                     {r.change7dPct >= 0 ? '+' : ''}
                     {r.change7dPct}%
+                  </td>
+                  <td
+                    className={`py-2.5 text-right font-mono tabular-nums font-semibold ${
+                      r.yoyPct >= 0 ? 'text-emerald-700' : 'text-rose-700'
+                    }`}
+                  >
+                    {r.yoyPct >= 0 ? '+' : ''}
+                    {r.yoyPct}%
                   </td>
                   <td className="py-2.5 text-right font-mono tabular-nums text-stone-800">+{r.cagr5yPct}%</td>
                   <td className="py-2.5 text-center">
