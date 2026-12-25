@@ -1,12 +1,13 @@
 {
-  "projectId": "protean-cairn-24flp",
-  "appId": "1:869453373105:web:d7301ea541c2e4ec2c8c90",
-  "apiKey": "AIzaSyCELQmAYxswgDHe6_vxlzXd0VK9T_nWttE",
-  "authDomain": "protean-cairn-24flp.firebaseapp.com",
-  "firestoreDatabaseId": "ai-studio-7853dc8b-b9e5-4bb9-b663-5ccc5e5589de",
-  "storageBucket": "protean-cairn-24flp.firebasestorage.app",
-  "messagingSenderId": "869453373105",
+  "projectId": "agrimarket-intelligence-ai",
+  "appId": "1:731937302349:web:a3743bca8bd4b2cdfef904",
+  "apiKey": "AIzaSyDRs_rSUj_OO0iapIG3I_HZ4InPHKsoZ4Q",
+  "authDomain": "agrimarket-intelligence-ai.firebaseapp.com",
+  "databaseURL": "https://agrimarket-intelligence-ai-default-rtdb.firebaseio.com",
+  "firestoreDatabaseId": "(default)",
+  "storageBucket": "agrimarket-intelligence-ai.firebasestorage.app",
+  "messagingSenderId": "731937302349",
   "measurementId": "",
-  "oAuthClientId": "869453373105-97heokda13mn8rhgq0hc8590087jgtrq.apps.googleusercontent.com",
+  "oAuthClientId": "",
   "recaptchaSiteKey": ""
 }
