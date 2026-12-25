@@ -664,6 +664,12 @@ function AgriMarketApp() {
   return (
     <MotionConfig reducedMotion="user">
       <div className="min-h-screen bg-[#F6F8F6] text-[#111C17] flex flex-col lg:flex-row">
+        <a
+          href="#main-content"
+          className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:px-4 focus:py-2 focus:rounded-lg focus:bg-[#0F5132] focus:text-white focus:text-xs focus:font-semibold"
+        >
+          Skip to main content
+        </a>
         {/* Desktop Sidebar (260px) */}
         <aside className="hidden lg:flex lg:flex-col lg:w-[260px] lg:fixed lg:inset-y-0 bg-white border-r border-stone-200 z-30">
           <div className="p-6 border-b border-stone-200">
@@ -680,7 +686,7 @@ function AgriMarketApp() {
             </div>
           </div>
 
-          <nav className="flex-1 p-4 space-y-1">
+          <nav aria-label="Primary navigation" className="flex-1 p-4 space-y-1">
             {navItems.map((item) => {
               const Icon = item.icon;
               const active = activeTab === item.id;
@@ -688,6 +694,7 @@ function AgriMarketApp() {
                 <button
                   key={item.id}
                   type="button"
+                  aria-current={active ? 'page' : undefined}
                   onClick={() => setActiveTab(item.id)}
                   className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
                     active
@@ -921,7 +928,7 @@ function AgriMarketApp() {
           </div>
 
           {/* Main Section Canvas */}
-          <main className="flex-1 px-4 sm:px-6 lg:px-8 py-6">
+          <main id="main-content" className="flex-1 px-4 sm:px-6 lg:px-8 py-6">
             <div className="max-w-[1320px] mx-auto space-y-6">
               {/* Bilingual DPDP Act 2023 Data Privacy & Consent Notice */}
               {!dpdpConsentAt && (
@@ -1293,7 +1300,7 @@ function AgriMarketApp() {
         </div>
 
         {/* Mobile Bottom Navigation (8 Tabs, Compact Scrollable Height) */}
-        <nav className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white border-t border-stone-200 flex items-center overflow-x-auto px-1 py-1.5">
+        <nav aria-label="Mobile navigation" className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white border-t border-stone-200 flex items-center overflow-x-auto px-1 py-1.5">
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
@@ -1301,6 +1308,7 @@ function AgriMarketApp() {
               <button
                 key={item.id}
                 type="button"
+                aria-current={active ? 'page' : undefined}
                 onClick={() => setActiveTab(item.id)}
                 className={`flex-1 min-w-[60px] flex flex-col items-center justify-center gap-0.5 py-1 px-1 rounded-lg text-[10px] font-semibold transition-colors ${
                   active ? 'text-[#0F5132]' : 'text-stone-500'

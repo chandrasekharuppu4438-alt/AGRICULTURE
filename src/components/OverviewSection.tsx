@@ -25,6 +25,7 @@ import {
 } from '../lib/analyticsEngine';
 import { LiveWeatherResponse, requestExecutiveBrief, weatherCodeToLabel } from '../lib/liveApi';
 import { PriceAlertDoc } from '../lib/firestoreRepo';
+import heroAgricultureImg from '../assets/images/hero_ap_ts_agriculture_1798051120907.jpg';
 
 interface OverviewSectionProps {
   lang: Lang;
@@ -179,7 +180,7 @@ export const OverviewSection: React.FC<OverviewSectionProps> = ({
       <div className="relative overflow-hidden rounded-2xl border border-stone-200 bg-[#0F3824] min-h-[176px]">
         {!heroImgFailed ? (
           <img
-            src="/src/assets/images/hero_ap_ts_agriculture_1798051120907.jpg"
+            src={heroAgricultureImg}
             alt="Andhra Pradesh and Telangana agricultural harvest fields"
             referrerPolicy="no-referrer"
             onError={() => setHeroImgFailed(true)}
@@ -424,26 +425,45 @@ export const OverviewSection: React.FC<OverviewSectionProps> = ({
             </h2>
             <p className="text-xs text-stone-500 mt-0.5">
               {district.name}, {stateName} ({district.lat.toFixed(2)}°N, {district.lon.toFixed(2)}°E) · Source: OPEN_METEO_LIVE
+              {liveWeather?.displayTimeIst ? ` · Updated ${liveWeather.displayTimeIst}` : ''}
+              {liveWeather?.stale ? ' · Cached Fallback' : ''}
             </p>
           </div>
           {liveWeather && (
-            <div className="flex items-center gap-4 text-xs font-mono tabular-nums text-stone-700">
+            <div className="flex flex-wrap items-center gap-3.5 text-xs font-mono tabular-nums text-stone-700">
               <span className="font-semibold text-base text-stone-900">{liveWeather.current.tempC}°C</span>
-              <span className="inline-flex items-center gap-1">
+              <span className="inline-flex items-center gap-1" title="Relative Humidity">
                 <Droplets className="w-3.5 h-3.5 text-sky-700" />
                 {liveWeather.current.humidityPct}%
               </span>
-              <span className="inline-flex items-center gap-1">
+              <span className="inline-flex items-center gap-1" title="Wind Speed & Direction">
                 <Wind className="w-3.5 h-3.5 text-stone-500" />
                 {liveWeather.current.windKmh} km/h
+                {liveWeather.current.windDirectionCompass ? ` ${liveWeather.current.windDirectionCompass}` : ''}
               </span>
-              <span className="inline-flex items-center gap-1">
+              <span className="inline-flex items-center gap-1" title="Current Precipitation">
                 <CloudRain className="w-3.5 h-3.5 text-emerald-700" />
                 {liveWeather.current.precipitationMm} mm
               </span>
+              {liveWeather.current.cloudCoverPct !== null && liveWeather.current.cloudCoverPct !== undefined && (
+                <span className="text-stone-600" title="Cloud Cover">
+                  Cloud {liveWeather.current.cloudCoverPct}%
+                </span>
+              )}
+              {liveWeather.current.soilMoisture0to1 !== null && liveWeather.current.soilMoisture0to1 !== undefined && (
+                <span className="text-emerald-800" title="Topsoil Moisture 0-1 cm">
+                  Soil {liveWeather.current.soilMoisture0to1} m³/m³
+                </span>
+              )}
             </div>
           )}
         </div>
+
+        {liveWeather?.warning && (
+          <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900">
+            {liveWeather.warning}
+          </div>
+        )}
 
         {weatherLoading ? (
           <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2.5">
@@ -452,24 +472,56 @@ export const OverviewSection: React.FC<OverviewSectionProps> = ({
             ))}
           </div>
         ) : liveWeather ? (
-          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2.5">
-            {liveWeather.daily.map((day) => (
-              <div
-                key={day.date}
-                className="rounded-lg bg-[#F6F8F6] border border-stone-200/80 p-3 flex flex-col justify-between gap-1.5"
-              >
-                <div className="text-[11px] font-mono text-stone-500">{day.date.slice(5)}</div>
-                <div className="text-xs font-medium text-stone-800 truncate">
-                  {weatherCodeToLabel(day.weatherCode, lang)}
+          <div className="space-y-3">
+            <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2.5">
+              {liveWeather.daily.map((day) => (
+                <div
+                  key={day.date}
+                  className="rounded-lg bg-[#F6F8F6] border border-stone-200/80 p-3 flex flex-col justify-between gap-1.5"
+                >
+                  <div className="text-[11px] font-mono text-stone-500">{day.date.slice(5)}</div>
+                  <div className="text-xs font-medium text-stone-800 truncate">
+                    {weatherCodeToLabel(day.weatherCode, lang)}
+                  </div>
+                  <div className="text-xs font-mono tabular-nums font-semibold text-stone-900">
+                    {day.tempMaxC}° / <span className="text-stone-500">{day.tempMinC}°</span>
+                  </div>
+                  <div className="text-[11px] font-mono tabular-nums text-emerald-800">
+                    {day.rainfallMm} mm · {day.rainProbPct}%
+                  </div>
                 </div>
-                <div className="text-xs font-mono tabular-nums font-semibold text-stone-900">
-                  {day.tempMaxC}° / <span className="text-stone-500">{day.tempMinC}°</span>
+              ))}
+            </div>
+
+            {liveWeather.agriAdvisory && (
+              <div className="rounded-lg bg-stone-50 border border-stone-200/90 p-3.5 text-xs space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-stone-900">
+                    {lang === 'te' ? 'వ్యవసాయ వాతావరణ సూచన' : 'Agricultural Weather Risk & Harvest Outlook'}
+                  </span>
+                  <div className="flex flex-wrap items-center gap-3 font-mono text-[11px]">
+                    <span className="text-emerald-800 font-semibold">
+                      Harvest: {liveWeather.agriAdvisory.harvestWindowSuitability}
+                    </span>
+                    <span className="text-amber-800">
+                      Heat: {liveWeather.agriAdvisory.heatStressLevel}
+                    </span>
+                    <span className="text-sky-800">
+                      Fungal: {liveWeather.agriAdvisory.humidityFungalRisk}
+                    </span>
+                    <span className="text-stone-700">
+                      7D Rain: {liveWeather.agriAdvisory.rainfall7dTotalMm} mm
+                    </span>
+                  </div>
                 </div>
-                <div className="text-[11px] font-mono tabular-nums text-emerald-800">
-                  {day.rainfallMm} mm · {day.rainProbPct}%
-                </div>
+                <p className="text-stone-700 leading-relaxed">
+                  {liveWeather.agriAdvisory.cropAlerts[0] || liveWeather.agriAdvisory.summary}
+                </p>
+                <p className="text-[10px] text-stone-500">
+                  {liveWeather.agriAdvisory.disclaimer}
+                </p>
               </div>
-            ))}
+            )}
           </div>
         ) : (
           <div className="text-xs text-stone-500 py-3">

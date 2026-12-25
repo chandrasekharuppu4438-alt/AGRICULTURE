@@ -41,6 +41,28 @@ import { FirestorePhase1Repository, wrapAdminFirestore } from './server/firestor
 import type { FirestoreDocumentStore } from './server/firestoreRepository.ts';
 import { FirestoreProcurementStore } from './server/firestoreProcurementStore.ts';
 import type { ProcurementPersistenceAdapter } from './server/firestoreProcurementStore.ts';
+import {
+  AGMARKNET_RESOURCE_ID,
+  AGMARKNET_SOURCE_ATTRIBUTION,
+  MandiIngestionService,
+  classifyAgmarknetHttpFailure,
+  computeArrivalAnalytics,
+  computeTargetCropCoverage,
+  computeVerifiedComparisons,
+  formatUtcToIst,
+  matchesAgmarknetCommodity,
+  matchesDistrictFilter,
+} from './server/mandiIngestionService.ts';
+import type { IngestionSummary, VerifiedMandiRecord } from './server/mandiIngestionService.ts';
+import {
+  WeatherSnapshotStore,
+  fetchOpenMeteoWithRetry,
+  parseOpenMeteoArchivePayload,
+  parseOpenMeteoLivePayload,
+  resolveSupportedDistrict,
+  validateCoordinates,
+} from './server/weatherService.ts';
+import type { NormalizedArchiveWeather, NormalizedLiveWeather } from './server/weatherService.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -92,65 +114,19 @@ interface CacheEntry<T> {
   data: T;
   fetchedAt: number;
 }
-const archiveWeatherCache = new Map<string, CacheEntry<unknown>>();
-const liveWeatherCache = new Map<string, CacheEntry<unknown>>();
+const archiveWeatherCache = new Map<string, CacheEntry<NormalizedArchiveWeather>>();
+const liveWeatherCache = new Map<string, CacheEntry<NormalizedLiveWeather>>();
 const agmarknetCache = new Map<
   string,
   CacheEntry<{
     filterUsed: string;
-    records: {
-      date: string;
-      state: string;
-      district: string;
-      market: string;
-      commodity: string;
-      variety: string;
-      minPrice: number;
-      maxPrice: number;
-      modalPrice: number;
-      arrivalsTonnes?: number;
-      priceSource: 'DATA_GOV_AGMARKNET';
-    }[];
+    records: VerifiedMandiRecord[];
+    ingestionSummary?: IngestionSummary;
   }>
 >();
 const ARCHIVE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
 const LIVE_TTL_MS = 15 * 60 * 1000; // 15 minutes
 const AGMARKNET_TTL_MS = 15 * 60 * 1000; // 15 minutes
-
-const AGMARKNET_CROP_ALIASES: Record<string, string[]> = {
-  tomato: ['tomato'],
-  onion: ['onion'],
-  'dry chilli': ['dry chillies', 'dry chilli', 'chillies', 'chilli red', 'red chillies', 'mirchi'],
-  paddy: ['paddy(dhan)', 'paddy', 'dhan', 'rice'],
-  maize: ['maize', 'corn'],
-};
-
-function matchesAgmarknetCommodity(recordCommodity: string, requestedCommodity: string): boolean {
-  const reqLower = requestedCommodity.trim().toLowerCase();
-  if (!reqLower) return true;
-  const recLower = recordCommodity.trim().toLowerCase();
-  if (recLower.includes(reqLower) || reqLower.includes(recLower)) return true;
-  const aliases = AGMARKNET_CROP_ALIASES[reqLower];
-  if (aliases) {
-    return aliases.some((a) => recLower.includes(a) || a.includes(recLower));
-  }
-  return false;
-}
-
-function normalizeAgmarknetDate(raw: string): string | null {
-  if (!raw) return null;
-  const trimmed = raw.trim();
-  // Format: DD/MM/YYYY or DD-MM-YYYY
-  const dmy = trimmed.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/);
-  if (dmy) {
-    const [, dd, mm, yyyy] = dmy;
-    return `${yyyy}-${mm.padStart(2, '0')}-${dd.padStart(2, '0')}`;
-  }
-  // Format: YYYY-MM-DD
-  const ymd = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})/);
-  if (ymd) return `${ymd[1]}-${ymd[2]}-${ymd[3]}`;
-  return null;
-}
 
 function getYesterdayISO(): string {
   const d = new Date();
@@ -357,6 +333,12 @@ export async function createApp(options: CreateAppOptions = {}) {
     });
     await procurementService.ready();
   }
+
+  // Module 1 (Verified Mandi Ingestion) & Module 4 (Weather Snapshots) services backed by Firestore when healthy
+  const activeFirestoreStore =
+    firestoreRuntimeMeta || options.firestoreStore ? sharedFirestoreStore : null;
+  const mandiIngestionService = new MandiIngestionService(activeFirestoreStore);
+  const weatherSnapshotStore = new WeatherSnapshotStore(activeFirestoreStore);
 
   // Ephemeral server-only HMAC signing key for security handshakes (never hardcoded or exposed)
   const securitySigningKey = crypto.randomBytes(32);
@@ -772,65 +754,70 @@ export async function createApp(options: CreateAppOptions = {}) {
     }
   );
 
-  // 1. Open-Meteo 5-Year Historical Weather Archive (REAL, no key needed, cached per district)
+  // 1. Open-Meteo 5-Year Historical Weather Archive (REAL, extended daily metrics, retry, dedup, Firestore audit)
   app.get('/api/weather/archive', async (req: Request, res: Response) => {
     try {
       const districtName = String(req.query.district || '').trim();
-      const district = DISTRICTS.find((d) => d.name.toLowerCase() === districtName.toLowerCase());
-      if (!district) {
-        return res.status(400).json({ error: 'Invalid district. Only Andhra Pradesh and Telangana districts are supported.' });
+      const district = resolveSupportedDistrict(districtName);
+      if (!district || !validateCoordinates(district.lat, district.lon)) {
+        return res.status(400).json({
+          error: 'Invalid district or coordinates. Only Andhra Pradesh and Telangana districts are supported.',
+        });
       }
 
+      const forceRefresh = String(req.query.refresh || '') === '1';
       const cached = archiveWeatherCache.get(district.name);
-      if (cached && Date.now() - cached.fetchedAt < ARCHIVE_TTL_MS) {
-        return res.json({ ...(cached.data as object), cached: true });
+      if (!forceRefresh && cached && Date.now() - cached.fetchedAt < ARCHIVE_TTL_MS) {
+        return res.json({ ...cached.data, cached: true });
       }
 
+      const startDate = '2021-01-01';
       const endDate = getYesterdayISO();
       const url = new URL('https://archive-api.open-meteo.com/v1/archive');
       url.searchParams.set('latitude', String(district.lat));
       url.searchParams.set('longitude', String(district.lon));
-      url.searchParams.set('start_date', '2021-01-01');
+      url.searchParams.set('start_date', startDate);
       url.searchParams.set('end_date', endDate);
-      url.searchParams.set('daily', 'temperature_2m_mean,precipitation_sum');
+      url.searchParams.set(
+        'daily',
+        'temperature_2m_mean,temperature_2m_max,temperature_2m_min,precipitation_sum,wind_speed_10m_max,relative_humidity_2m_mean'
+      );
       url.searchParams.set('timezone', 'Asia/Kolkata');
 
-      const result = await fetchJsonWithTimeout(url.toString(), 15000);
+      const result = await fetchOpenMeteoWithRetry(url.toString(), 15000, 2);
       if (!result.ok) {
-        return res.status(502).json({ error: 'Open-Meteo archive service returned an error.', status: result.status });
+        if (cached) {
+          return res.json({
+            ...cached.data,
+            cached: true,
+            stale: true,
+            warning: `Open-Meteo archive returned HTTP ${result.status}; serving last verified cached archive.`,
+          });
+        }
+        return res.status(502).json({
+          error: 'Open-Meteo archive service returned an error.',
+          status: result.status,
+          requestId: res.locals.requestId,
+        });
       }
 
-      const payload = result.data as {
-        daily?: { time?: string[]; temperature_2m_mean?: (number | null)[]; precipitation_sum?: (number | null)[] };
-      };
-      const times = payload.daily?.time || [];
-      const temps = payload.daily?.temperature_2m_mean || [];
-      const rains = payload.daily?.precipitation_sum || [];
-
-      const points = times
-        .map((date, idx) => {
-          const t = temps[idx];
-          const r = rains[idx];
-          if (t === null || t === undefined) return null;
-          return {
-            date,
-            tempMeanC: Number(t.toFixed(1)),
-            rainfallMm: Number((r ?? 0).toFixed(1)),
-          };
-        })
-        .filter(Boolean);
-
-      const responseData = {
-        district: district.name,
-        state: district.state,
-        source: 'OPEN_METEO_ARCHIVE',
-        startDate: '2021-01-01',
+      const parsed = parseOpenMeteoArchivePayload(
+        (result.data || {}) as Record<string, unknown>,
+        district,
+        startDate,
         endDate,
-        count: points.length,
-        points,
-      };
-      archiveWeatherCache.set(district.name, { data: responseData, fetchedAt: Date.now() });
-      return res.json({ ...responseData, cached: false });
+        new Date()
+      );
+      if (!parsed || parsed.count === 0) {
+        return res.status(502).json({
+          error: 'Open-Meteo archive returned an empty or malformed dataset.',
+          requestId: res.locals.requestId,
+        });
+      }
+
+      archiveWeatherCache.set(district.name, { data: parsed, fetchedAt: Date.now() });
+      void weatherSnapshotStore.saveArchiveMetadata(parsed);
+      return res.json({ ...parsed, cached: false });
     } catch (err) {
       return res.status(502).json({
         error: 'Failed to fetch Open-Meteo archive weather.',
@@ -840,155 +827,171 @@ export async function createApp(options: CreateAppOptions = {}) {
     }
   });
 
-  // 2. Open-Meteo Live Weather & 7-Day Forecast (REAL, no key needed, cached per district)
-  app.get('/api/weather/live', async (req: Request, res: Response) => {
-    try {
-      const districtName = String(req.query.district || '').trim();
-      const district = DISTRICTS.find((d) => d.name.toLowerCase() === districtName.toLowerCase());
-      if (!district) {
-        return res.status(400).json({ error: 'Invalid district.' });
-      }
-
-      const cached = liveWeatherCache.get(district.name);
-      if (cached && Date.now() - cached.fetchedAt < LIVE_TTL_MS) {
-        return res.json({ ...(cached.data as object), cached: true });
-      }
-
-      const url = new URL('https://api.open-meteo.com/v1/forecast');
-      url.searchParams.set('latitude', String(district.lat));
-      url.searchParams.set('longitude', String(district.lon));
-      url.searchParams.set('current', 'temperature_2m,relative_humidity_2m,precipitation,wind_speed_10m,weather_code');
-      url.searchParams.set('daily', 'weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,precipitation_probability_max');
-      url.searchParams.set('timezone', 'Asia/Kolkata');
-      url.searchParams.set('forecast_days', '7');
-
-      const result = await fetchJsonWithTimeout(url.toString(), 12000);
-      if (!result.ok) {
-        return res.status(502).json({ error: 'Open-Meteo forecast service returned an error.' });
-      }
-
-      const payload = result.data as {
-        current?: {
-          time?: string;
-          temperature_2m?: number;
-          relative_humidity_2m?: number;
-          precipitation?: number;
-          wind_speed_10m?: number;
-          weather_code?: number;
-        };
-        daily?: {
-          time?: string[];
-          weather_code?: number[];
-          temperature_2m_max?: number[];
-          temperature_2m_min?: number[];
-          precipitation_sum?: number[];
-          precipitation_probability_max?: number[];
-        };
-      };
-
-      const daily = (payload.daily?.time || []).map((date, idx) => ({
-        date,
-        weatherCode: payload.daily?.weather_code?.[idx] ?? 0,
-        tempMaxC: Number((payload.daily?.temperature_2m_max?.[idx] ?? 30).toFixed(1)),
-        tempMinC: Number((payload.daily?.temperature_2m_min?.[idx] ?? 21).toFixed(1)),
-        rainfallMm: Number((payload.daily?.precipitation_sum?.[idx] ?? 0).toFixed(1)),
-        rainProbPct: payload.daily?.precipitation_probability_max?.[idx] ?? 0,
-      }));
-
-      const responseData = {
-        district: district.name,
-        state: district.state,
-        source: 'OPEN_METEO_LIVE',
-        current: {
-          time: payload.current?.time || new Date().toISOString(),
-          tempC: Number((payload.current?.temperature_2m ?? 29).toFixed(1)),
-          humidityPct: payload.current?.relative_humidity_2m ?? 60,
-          precipitationMm: Number((payload.current?.precipitation ?? 0).toFixed(1)),
-          windKmh: Number((payload.current?.wind_speed_10m ?? 8).toFixed(1)),
-          weatherCode: payload.current?.weather_code ?? 0,
+  // Helper for Module 4 Open-Meteo live weather + agricultural advisory
+  const fetchDistrictLiveWeather = async (districtName: string, forceRefresh = false) => {
+    const district = resolveSupportedDistrict(districtName);
+    if (!district || !validateCoordinates(district.lat, district.lon)) {
+      return {
+        status: 400 as const,
+        body: {
+          error: 'Invalid district. Only verified Andhra Pradesh and Telangana districts are supported.',
         },
-        daily,
       };
-      liveWeatherCache.set(district.name, { data: responseData, fetchedAt: Date.now() });
-      return res.json({ ...responseData, cached: false });
-    } catch (err) {
-      return res.status(502).json({
-        error: 'Failed to fetch live Open-Meteo weather.',
-        requestId: res.locals.requestId,
-        ...(isProd ? {} : { details: err instanceof Error ? err.message : String(err) }),
-      });
     }
+
+    const cached = liveWeatherCache.get(district.name);
+    if (!forceRefresh && cached && Date.now() - cached.fetchedAt < LIVE_TTL_MS) {
+      return { status: 200 as const, body: { ...cached.data, cached: true } };
+    }
+
+    const url = new URL('https://api.open-meteo.com/v1/forecast');
+    url.searchParams.set('latitude', String(district.lat));
+    url.searchParams.set('longitude', String(district.lon));
+    url.searchParams.set(
+      'current',
+      'temperature_2m,relative_humidity_2m,precipitation,wind_speed_10m,wind_direction_10m,cloud_cover,weather_code'
+    );
+    url.searchParams.set('hourly', 'soil_moisture_0_to_1cm,soil_moisture_1_to_3cm');
+    url.searchParams.set(
+      'daily',
+      'weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,precipitation_probability_max,wind_speed_10m_max,wind_direction_10m_dominant'
+    );
+    url.searchParams.set('timezone', 'Asia/Kolkata');
+    url.searchParams.set('forecast_days', '7');
+
+    try {
+      const result = await fetchOpenMeteoWithRetry(url.toString(), 12000, 2);
+      if (!result.ok) {
+        const fallback = cached?.data ?? (await weatherSnapshotStore.loadLiveSnapshot(district.name));
+        if (fallback) {
+          return {
+            status: 200 as const,
+            body: {
+              ...fallback,
+              cached: true,
+              stale: true,
+              warning: `Open-Meteo returned HTTP ${result.status}; serving last verified weather snapshot.`,
+            },
+          };
+        }
+        return {
+          status: 502 as const,
+          body: { error: `Open-Meteo forecast service returned HTTP ${result.status}.` },
+        };
+      }
+
+      const parsed = parseOpenMeteoLivePayload(
+        (result.data || {}) as Record<string, unknown>,
+        district,
+        new Date()
+      );
+      if (!parsed) {
+        return {
+          status: 502 as const,
+          body: { error: 'Open-Meteo forecast returned incomplete meteorological readings.' },
+        };
+      }
+
+      liveWeatherCache.set(district.name, { data: parsed, fetchedAt: Date.now() });
+      void weatherSnapshotStore.saveLiveSnapshot(parsed);
+      return { status: 200 as const, body: { ...parsed, cached: false } };
+    } catch (err) {
+      const fallback = cached?.data ?? (await weatherSnapshotStore.loadLiveSnapshot(district.name));
+      if (fallback) {
+        return {
+          status: 200 as const,
+          body: {
+            ...fallback,
+            cached: true,
+            stale: true,
+            warning: 'Open-Meteo temporarily unreachable; serving last verified weather snapshot.',
+          },
+        };
+      }
+      return {
+        status: 502 as const,
+        body: {
+          error: 'Failed to fetch live Open-Meteo weather.',
+          ...(isProd ? {} : { details: err instanceof Error ? err.message : String(err) }),
+        },
+      };
+    }
+  };
+
+  // 2. Open-Meteo Live Weather & 7-Day Forecast (REAL, extended params, UTC+IST, agricultural intelligence)
+  app.get('/api/weather/live', async (req: Request, res: Response) => {
+    const districtName = String(req.query.district || '').trim();
+    const forceRefresh = String(req.query.refresh || '') === '1';
+    const outcome = await fetchDistrictLiveWeather(districtName, forceRefresh);
+    return res.status(outcome.status).json({
+      ...outcome.body,
+      ...(outcome.status >= 400 ? { requestId: res.locals.requestId } : {}),
+    });
   });
 
-  // 3. data.gov.in AGMARKNET Daily Mandi Prices Server-Side Proxy (with 15-min caching, 429 handling, crop aliases & attribution)
-  // Resource: 9ef84268-d588-465a-a308-a864a43d0070 (filters[state.keyword] -> fallback filters[state])
+  // 2b. Agricultural Weather Intelligence & Crop Stress Endpoint (Module 4)
+  app.get('/api/weather/intelligence', async (req: Request, res: Response) => {
+    const districtName = String(req.query.district || 'Guntur').trim();
+    const forceRefresh = String(req.query.refresh || '') === '1';
+    const outcome = await fetchDistrictLiveWeather(districtName, forceRefresh);
+    return res.status(outcome.status).json({
+      ...outcome.body,
+      ...(outcome.status >= 400 ? { requestId: res.locals.requestId } : {}),
+    });
+  });
+
+  // 3. data.gov.in AGMARKNET Daily Mandi Prices Server-Side Proxy (Module 1 Hardened)
+  // Resource: 9ef84268-d588-465a-a308-a864a43d0070
   app.get('/api/agmarknet', async (req: Request, res: Response) => {
     const apiKey = process.env.DATA_GOV_API_KEY;
     const state = String(req.query.state || '').trim() as StateName;
     const district = String(req.query.district || '').trim();
+    const market = String(req.query.market || req.query.mandi || '').trim();
     const commodity = String(req.query.commodity || '').trim();
+    const fromDate = String(req.query.fromDate || '').trim();
+    const toDate = String(req.query.toDate || '').trim();
     const forceRefresh = String(req.query.refresh || '') === '1';
 
     if (!ALLOWED_STATES.has(state)) {
       return res.status(400).json({ error: 'State must be Andhra Pradesh or Telangana.' });
     }
 
-    const sourceAttribution =
-      'data.gov.in AGMARKNET (Ministry of Agriculture & Farmers Welfare, Resource 9ef84268-d588-465a-a308-a864a43d0070)';
-
     if (!apiKey) {
       return res.status(503).json({
         configured: false,
         source: 'DATA_GOV_AGMARKNET',
-        sourceAttribution,
+        sourceAttribution: AGMARKNET_SOURCE_ATTRIBUTION,
         error: 'DATA_GOV_API_KEY is not configured in server secrets. Add DATA_GOV_API_KEY in Render Environment or Settings > Secrets to enable live AGMARKNET sync.',
         records: [],
       });
     }
 
     const buildAgmarknetPayload = (
-      normalized: {
-        date: string;
-        state: string;
-        district: string;
-        market: string;
-        commodity: string;
-        variety: string;
-        minPrice: number;
-        maxPrice: number;
-        modalPrice: number;
-        arrivalsTonnes?: number;
-        priceSource: 'DATA_GOV_AGMARKNET';
-      }[],
+      normalized: VerifiedMandiRecord[],
       filterUsed: string,
       fetchedAt: number,
-      meta: { cached: boolean; stale?: boolean; warning?: string }
+      meta: { cached: boolean; stale?: boolean; warning?: string; ingestionSummary?: IngestionSummary }
     ) => {
-      const districtObj = DISTRICTS.find((d) => d.name.toLowerCase() === district.toLowerCase());
-      const distAliases = districtObj ? districtObj.agmarknetAliases.map((a) => a.toLowerCase()) : [district.toLowerCase()];
-
+      const marketLower = market.toLowerCase();
       const matched = normalized.filter((row) => {
-        const distOk =
-          !district ||
-          distAliases.some((a) => row.district.toLowerCase().includes(a) || a.includes(row.district.toLowerCase()));
+        const distOk = matchesDistrictFilter(row, district);
         const commOk = matchesAgmarknetCommodity(row.commodity, commodity);
-        return distOk && commOk;
+        const marketOk = !marketLower || row.market.toLowerCase().includes(marketLower);
+        const fromOk = !fromDate || row.arrivalDate >= fromDate;
+        const toOk = !toDate || row.arrivalDate <= toDate;
+        return distOk && commOk && marketOk && fromOk && toOk;
       });
 
       const latestRecordDate =
-        normalized.length > 0 ? normalized.map((r) => r.date).sort().slice(-1)[0] : null;
-      const targetCropCoverage = {
-        tomato: normalized.filter((r) => matchesAgmarknetCommodity(r.commodity, 'Tomato')).length,
-        onion: normalized.filter((r) => matchesAgmarknetCommodity(r.commodity, 'Onion')).length,
-        dryChilli: normalized.filter((r) => matchesAgmarknetCommodity(r.commodity, 'Dry Chilli')).length,
-        paddy: normalized.filter((r) => matchesAgmarknetCommodity(r.commodity, 'Paddy')).length,
-        maize: normalized.filter((r) => matchesAgmarknetCommodity(r.commodity, 'Maize')).length,
-      };
+        normalized.length > 0 ? normalized.map((r) => r.arrivalDate).sort().slice(-1)[0] : null;
+      const targetCropCoverage = computeTargetCropCoverage(normalized);
+      const arrivalAnalytics = computeArrivalAnalytics(matched.length > 0 ? matched : normalized);
+      const comparisons = computeVerifiedComparisons(matched.length > 0 ? matched : normalized);
 
       return {
         configured: true,
-        source: 'DATA_GOV_AGMARKNET',
-        sourceAttribution,
+        source: 'DATA_GOV_AGMARKNET' as const,
+        sourceAttribution: AGMARKNET_SOURCE_ATTRIBUTION,
         filterUsed,
         cached: meta.cached,
         ...(meta.stale ? { stale: true } : {}),
@@ -999,8 +1002,15 @@ export async function createApp(options: CreateAppOptions = {}) {
         matchedCount: matched.length,
         matchedRecords: matched,
         targetCropCoverage,
-        stateSampleRecords: normalized.slice(0, 40),
+        arrivalAnalytics,
+        districtComparison: comparisons.districtComparison.slice(0, 20),
+        marketComparison: comparisons.marketComparison.slice(0, 25),
+        priceMovement: comparisons.priceMovement,
+        ...(meta.ingestionSummary ? { ingestionSummary: meta.ingestionSummary } : {}),
+        stateSampleRecords: normalized.slice(0, 50),
         syncedAt: new Date(fetchedAt).toISOString(),
+        lastUpdatedUtc: new Date(fetchedAt).toISOString(),
+        lastUpdatedIst: formatUtcToIst(fetchedAt),
       };
     };
 
@@ -1009,13 +1019,13 @@ export async function createApp(options: CreateAppOptions = {}) {
       return res.json(
         buildAgmarknetPayload(cachedEntry.data.records, cachedEntry.data.filterUsed, cachedEntry.fetchedAt, {
           cached: true,
+          ingestionSummary: cachedEntry.data.ingestionSummary,
         })
       );
     }
 
-    const resourceId = '9ef84268-d588-465a-a308-a864a43d0070';
     const tryQuery = async (stateFilterParam: string) => {
-      const url = new URL(`https://api.data.gov.in/resource/${resourceId}`);
+      const url = new URL(`https://api.data.gov.in/resource/${AGMARKNET_RESOURCE_ID}`);
       url.searchParams.set('api-key', apiKey);
       url.searchParams.set('format', 'json');
       url.searchParams.set('limit', '500');
@@ -1025,107 +1035,197 @@ export async function createApp(options: CreateAppOptions = {}) {
 
     try {
       let attempt = await tryQuery('filters[state.keyword]');
-      let records = ((attempt.data as { records?: Record<string, string>[] })?.records || []) as Record<string, string>[];
+      let rawPayload = attempt.data as { records?: unknown } | null;
+      let rawRecords = Array.isArray(rawPayload?.records)
+        ? (rawPayload.records as Record<string, unknown>[])
+        : [];
       let filterUsed = 'filters[state.keyword]';
 
-      if (attempt.status !== 429 && (!attempt.ok || records.length === 0)) {
+      if (
+        attempt.status !== 429 &&
+        attempt.status !== 401 &&
+        attempt.status !== 403 &&
+        (!attempt.ok || rawRecords.length === 0)
+      ) {
         attempt = await tryQuery('filters[state]');
-        records = ((attempt.data as { records?: Record<string, string>[] })?.records || []) as Record<string, string>[];
+        rawPayload = attempt.data as { records?: unknown } | null;
+        rawRecords = Array.isArray(rawPayload?.records)
+          ? (rawPayload.records as Record<string, unknown>[])
+          : [];
         filterUsed = 'filters[state]';
       }
 
-      if (attempt.status === 429) {
-        if (cachedEntry) {
-          return res.json(
-            buildAgmarknetPayload(cachedEntry.data.records, cachedEntry.data.filterUsed, cachedEntry.fetchedAt, {
-              cached: true,
-              stale: true,
-              warning: 'data.gov.in rate limit (HTTP 429) reached; serving last verified cached AGMARKNET snapshot.',
-            })
-          );
-        }
-        res.setHeader('Retry-After', '60');
-        return res.status(429).json({
-          configured: true,
-          source: 'DATA_GOV_AGMARKNET',
-          sourceAttribution,
-          rateLimited: true,
-          error: 'data.gov.in AGMARKNET rate limit reached (HTTP 429). Please retry after 60 seconds.',
-          records: [],
-        });
-      }
-
       if (!attempt.ok) {
+        const classified = classifyAgmarknetHttpFailure(attempt.status);
+        void mandiIngestionService.recordIngestionFailure({
+          state,
+          filterUsed,
+          httpStatus: attempt.status,
+          status: attempt.status === 429 ? 'RATE_LIMITED' : 'ERROR',
+          errorDetail: classified.message,
+        });
+
         if (cachedEntry) {
           return res.json(
             buildAgmarknetPayload(cachedEntry.data.records, cachedEntry.data.filterUsed, cachedEntry.fetchedAt, {
               cached: true,
               stale: true,
-              warning: `data.gov.in returned HTTP ${attempt.status}; serving last verified cached AGMARKNET snapshot.`,
+              warning: `${classified.message} Serving last verified cached AGMARKNET snapshot.`,
+              ingestionSummary: cachedEntry.data.ingestionSummary,
             })
           );
         }
-        return res.status(502).json({
+        if (attempt.status === 429) {
+          res.setHeader('Retry-After', '60');
+        }
+        return res.status(classified.httpStatus).json({
           configured: true,
           source: 'DATA_GOV_AGMARKNET',
-          sourceAttribution,
-          error: `data.gov.in AGMARKNET responded with HTTP ${attempt.status}.`,
+          sourceAttribution: AGMARKNET_SOURCE_ATTRIBUTION,
+          errorCode: classified.code,
+          rateLimited: attempt.status === 429,
+          error: classified.message,
           requestId: res.locals.requestId,
           records: [],
         });
       }
 
-      const normalized = records
-        .map((r) => {
-          const isoDate = normalizeAgmarknetDate(r.arrival_date || r.Arrival_Date || '');
-          const modalPrice = Number(r.modal_price || r.Modal_Price || 0);
-          const minPrice = Number(r.min_price || r.Min_Price || 0);
-          const maxPrice = Number(r.max_price || r.Max_Price || 0);
-          const rawArrivals = Number(r.arrivals_in_qtl ?? r.arrivals ?? r.Arrivals ?? NaN);
-          if (!isoDate || !Number.isFinite(modalPrice) || modalPrice <= 0) return null;
-          return {
-            date: isoDate,
-            state: r.state || r.State || state,
-            district: r.district || r.District || '',
-            market: r.market || r.Market || '',
-            commodity: r.commodity || r.Commodity || '',
-            variety: r.variety || r.Variety || '',
-            minPrice: Number.isFinite(minPrice) && minPrice > 0 ? minPrice : Math.round(modalPrice * 0.94),
-            maxPrice: Number.isFinite(maxPrice) && maxPrice > 0 ? maxPrice : Math.round(modalPrice * 1.06),
-            modalPrice,
-            ...(Number.isFinite(rawArrivals) && rawArrivals >= 0
-              ? { arrivalsTonnes: Number((rawArrivals / 10).toFixed(2)) }
-              : {}),
-            priceSource: 'DATA_GOV_AGMARKNET' as const,
-          };
+      if (!rawPayload || !Array.isArray(rawPayload.records)) {
+        void mandiIngestionService.recordIngestionFailure({
+          state,
+          filterUsed,
+          httpStatus: attempt.status,
+          status: 'ERROR',
+          errorDetail: 'Malformed JSON payload from data.gov.in (missing records array).',
+        });
+        return res.status(502).json({
+          configured: true,
+          source: 'DATA_GOV_AGMARKNET',
+          sourceAttribution: AGMARKNET_SOURCE_ATTRIBUTION,
+          errorCode: 'MALFORMED_RESPONSE',
+          error: 'data.gov.in AGMARKNET returned a malformed payload without a records array.',
+          requestId: res.locals.requestId,
+          records: [],
+        });
+      }
+
+      const fetchedAt = new Date();
+      const { records: normalized, summary: ingestionSummary } =
+        await mandiIngestionService.ingestRawBatch({
+          state,
+          filterUsed,
+          httpStatus: attempt.status,
+          rawRecords,
+          fetchedAt,
+        });
+
+      agmarknetCache.set(state, {
+        data: { filterUsed, records: normalized, ingestionSummary },
+        fetchedAt: fetchedAt.getTime(),
+      });
+
+      return res.json(
+        buildAgmarknetPayload(normalized, filterUsed, fetchedAt.getTime(), {
+          cached: false,
+          ingestionSummary,
         })
-        .filter((x): x is NonNullable<typeof x> => Boolean(x));
-
-      const fetchedAt = Date.now();
-      agmarknetCache.set(state, { data: { filterUsed, records: normalized }, fetchedAt });
-
-      return res.json(buildAgmarknetPayload(normalized, filterUsed, fetchedAt, { cached: false }));
+      );
     } catch (err) {
+      const classified = classifyAgmarknetHttpFailure(0, err);
+      void mandiIngestionService.recordIngestionFailure({
+        state,
+        filterUsed: 'filters[state.keyword]',
+        httpStatus: classified.httpStatus,
+        status: 'ERROR',
+        errorDetail: classified.message,
+      });
+
       if (cachedEntry) {
         return res.json(
           buildAgmarknetPayload(cachedEntry.data.records, cachedEntry.data.filterUsed, cachedEntry.fetchedAt, {
             cached: true,
             stale: true,
-            warning: 'Upstream data.gov.in unreachable; serving last verified cached AGMARKNET snapshot.',
+            warning: `${classified.message} Serving last verified cached AGMARKNET snapshot.`,
+            ingestionSummary: cachedEntry.data.ingestionSummary,
           })
         );
       }
-      return res.status(502).json({
+      return res.status(classified.httpStatus).json({
         configured: true,
         source: 'DATA_GOV_AGMARKNET',
-        sourceAttribution,
-        error: 'Failed to reach data.gov.in AGMARKNET endpoint.',
+        sourceAttribution: AGMARKNET_SOURCE_ATTRIBUTION,
+        errorCode: classified.code,
+        error: classified.message,
         requestId: res.locals.requestId,
         ...(isProd ? {} : { details: err instanceof Error ? err.message : String(err) }),
         records: [],
       });
     }
   });
+
+  // 3b. Query Verified Persisted Official Mandi Records & Arrival Analytics (Module 1)
+  app.get(
+    '/api/mandi/verified',
+    asyncRoute(async (req: Request, res: Response) => {
+      const state = String(req.query.state || '').trim();
+      const district = String(req.query.district || '').trim();
+      const market = String(req.query.market || req.query.mandi || '').trim();
+      const commodity = String(req.query.commodity || '').trim();
+      const fromDate = String(req.query.fromDate || '').trim();
+      const toDate = String(req.query.toDate || '').trim();
+
+      if (state && !ALLOWED_STATES.has(state)) {
+        return res.status(400).json({ error: 'State must be Andhra Pradesh or Telangana.' });
+      }
+      if (fromDate && !/^\d{4}-\d{2}-\d{2}$/.test(fromDate)) {
+        return res.status(400).json({ error: 'fromDate must be YYYY-MM-DD.' });
+      }
+      if (toDate && !/^\d{4}-\d{2}-\d{2}$/.test(toDate)) {
+        return res.status(400).json({ error: 'toDate must be YYYY-MM-DD.' });
+      }
+
+      const records = await mandiIngestionService.queryVerifiedRecords({
+        ...(state ? { state } : {}),
+        ...(district ? { district } : {}),
+        ...(market ? { market } : {}),
+        ...(commodity ? { commodity } : {}),
+        ...(fromDate ? { fromDate } : {}),
+        ...(toDate ? { toDate } : {}),
+      });
+
+      const arrivalAnalytics = computeArrivalAnalytics(records);
+      const comparisons = computeVerifiedComparisons(records);
+      const targetCropCoverage = computeTargetCropCoverage(records);
+
+      return res.json({
+        source: 'DATA_GOV_AGMARKNET',
+        sourceAttribution: AGMARKNET_SOURCE_ATTRIBUTION,
+        count: records.length,
+        latestRecordDate: records.length > 0 ? records[0].arrivalDate : null,
+        targetCropCoverage,
+        arrivalAnalytics,
+        districtComparison: comparisons.districtComparison,
+        marketComparison: comparisons.marketComparison,
+        dailyTrend: comparisons.dailyTrend,
+        priceMovement: comparisons.priceMovement,
+        records: records.slice(0, 200),
+      });
+    })
+  );
+
+  // 3c. Verified Mandi Ingestion Audit Logs (Module 1 — Admin-protected for operational telemetry)
+  app.get(
+    '/api/mandi/ingestion-logs',
+    requireRole('admin'),
+    asyncRoute(async (_req: Request, res: Response) => {
+      const logs = await mandiIngestionService.listIngestionLogs(30);
+      return res.json({
+        source: 'DATA_GOV_AGMARKNET',
+        count: logs.length,
+        logs,
+      });
+    })
+  );
 
   // 4. data.gov.in Kisan Call Centre (KCC) Farmer Q&A Proxy
   // Resource: cef25fe2-9231-4128-8aec-2c948fedd43f

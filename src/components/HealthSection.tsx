@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import cropLeafAgronomyImg from '../assets/images/crop_leaf_agronomy_1798051121315.jpg';
 import { motion } from 'motion/react';
 import {
   AlertTriangle,
@@ -441,7 +442,7 @@ export const HealthSection: React.FC<HealthSectionProps> = ({
               <div className="rounded-xl overflow-hidden border border-stone-200 h-28 bg-emerald-950/5">
                 {!heroFallback ? (
                   <img
-                    src="/src/assets/images/crop_leaf_agronomy_1798051121315.jpg"
+                    src={cropLeafAgronomyImg}
                     alt="Healthy crop foliage and black cotton soil reference"
                     referrerPolicy="no-referrer"
                     onError={() => setHeroFallback(true)}

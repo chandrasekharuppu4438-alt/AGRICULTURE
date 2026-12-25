@@ -119,6 +119,8 @@ export const MarketSection: React.FC<MarketSectionProps> = ({
   const [ledgerPage, setLedgerPage] = useState<number>(1);
   const [csvScope, setCsvScope] = useState<CsvExportScope>('selected');
   const [csvFeedback, setCsvFeedback] = useState<string | null>(null);
+  const [agmCropFilter, setAgmCropFilter] = useState<string>('ALL');
+  const [agmSearch, setAgmSearch] = useState<string>('');
 
   const forecast = useMemo(() => computeShortTermForecast(mergedRows, horizon), [mergedRows, horizon]);
   const arrivals14d = useMemo(() => mergedRows.slice(-14), [mergedRows]);
@@ -501,7 +503,7 @@ export const MarketSection: React.FC<MarketSectionProps> = ({
                       {agmarknetSync.error}
                     </div>
                   ) : (
-                    <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-950 space-y-1">
+                    <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-950 space-y-1.5">
                       <div>
                         Synced {agmarknetSync.totalStateRecords || 0} {stateName} rows via{' '}
                         <span className="font-mono">{agmarknetSync.filterUsed}</span> ·{' '}
@@ -509,41 +511,141 @@ export const MarketSection: React.FC<MarketSectionProps> = ({
                       </div>
                       <div className="text-[11px] text-emerald-800/90 font-mono">
                         {agmarknetSync.latestRecordDate ? `Latest record: ${agmarknetSync.latestRecordDate} · ` : ''}
+                        {agmarknetSync.lastUpdatedIst ? `${agmarknetSync.lastUpdatedIst} · ` : ''}
                         {agmarknetSync.cached ? `Cache (${agmarknetSync.freshnessMinutes ?? 0}m old)` : 'Live fetch'}
                         {agmarknetSync.stale ? ' · STALE FALLBACK' : ''}
                       </div>
+                      {agmarknetSync.targetCropCoverage && (
+                        <div className="text-[11px] text-emerald-900/90 flex flex-wrap gap-x-3 gap-y-0.5 font-mono">
+                          <span>Tomato: {agmarknetSync.targetCropCoverage.tomato}</span>
+                          <span>Onion: {agmarknetSync.targetCropCoverage.onion}</span>
+                          <span>Dry Chilli: {agmarknetSync.targetCropCoverage.dryChilli}</span>
+                          <span>Paddy: {agmarknetSync.targetCropCoverage.paddy}</span>
+                          <span>Maize: {agmarknetSync.targetCropCoverage.maize}</span>
+                        </div>
+                      )}
                       {agmarknetSync.warning && (
                         <div className="text-[11px] text-amber-800 font-sans">{agmarknetSync.warning}</div>
                       )}
                     </div>
                   )}
 
-                  {agmarknetSync.stateSampleRecords && agmarknetSync.stateSampleRecords.length > 0 && (
-                    <div className="max-h-48 overflow-y-auto border border-stone-200 rounded-lg">
-                      <table className="w-full text-[11px]">
-                        <thead className="bg-stone-50 border-b border-stone-200 text-stone-500">
-                          <tr>
-                            <th className="p-2 text-left">Date</th>
-                            <th className="p-2 text-left">Market / Crop</th>
-                            <th className="p-2 text-right">Modal ₹/q</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-stone-100">
-                          {agmarknetSync.stateSampleRecords.slice(0, 12).map((r, i) => (
-                            <tr key={i}>
-                              <td className="p-2 font-mono">{r.date}</td>
-                              <td className="p-2 text-stone-700">
-                                {r.market} · {r.commodity}
-                              </td>
-                              <td className="p-2 text-right font-mono tabular-nums font-semibold">
-                                ₹{r.modalPrice.toLocaleString('en-IN')}
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
+                  {/* Official Market Arrival Analytics Status (never fabricated) */}
+                  {agmarknetSync.arrivalAnalytics && (
+                    <div
+                      className={`p-2.5 rounded-lg border text-[11px] leading-relaxed ${
+                        agmarknetSync.arrivalAnalytics.arrivalsAvailable
+                          ? 'bg-sky-50 border-sky-200 text-sky-950'
+                          : 'bg-stone-50 border-stone-200 text-stone-700'
+                      }`}
+                    >
+                      <span className="font-semibold">Official Arrivals: </span>
+                      {agmarknetSync.arrivalAnalytics.arrivalsAvailable ? (
+                        <span>
+                          {agmarknetSync.arrivalAnalytics.totalArrivalsTonnes?.toLocaleString('en-IN')} tonnes across{' '}
+                          {agmarknetSync.arrivalAnalytics.recordsWithArrivals} verified records.
+                        </span>
+                      ) : (
+                        <span>{agmarknetSync.arrivalAnalytics.message}</span>
+                      )}
                     </div>
                   )}
+
+                  {agmarknetSync.stateSampleRecords && agmarknetSync.stateSampleRecords.length > 0 && (() => {
+                    const pool =
+                      agmarknetSync.matchedRecords && agmarknetSync.matchedRecords.length > 0 && agmCropFilter === 'ALL' && !agmSearch.trim()
+                        ? agmarknetSync.matchedRecords
+                        : agmarknetSync.stateSampleRecords;
+                    const q = agmSearch.trim().toLowerCase();
+                    const filteredOfficial = pool.filter((r) => {
+                      const cropOk =
+                        agmCropFilter === 'ALL' ||
+                        (r.canonicalCommodity || r.commodity).toLowerCase() === agmCropFilter.toLowerCase();
+                      const qOk =
+                        !q ||
+                        `${r.district} ${r.market} ${r.commodity} ${r.variety || ''} ${r.grade || ''}`
+                          .toLowerCase()
+                          .includes(q);
+                      return cropOk && qOk;
+                    });
+
+                    return (
+                      <div className="space-y-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <select
+                            value={agmCropFilter}
+                            onChange={(e) => setAgmCropFilter(e.target.value)}
+                            aria-label="Filter official mandi crop"
+                            className="rounded-lg border border-stone-300 bg-white px-2 py-1 text-[11px] text-stone-800"
+                          >
+                            <option value="ALL">All Official Crops</option>
+                            <option value="Tomato">Tomato</option>
+                            <option value="Onion">Onion</option>
+                            <option value="Dry Chilli">Dry Chilli</option>
+                            <option value="Paddy">Paddy</option>
+                            <option value="Maize">Maize</option>
+                          </select>
+                          <input
+                            type="text"
+                            value={agmSearch}
+                            onChange={(e) => setAgmSearch(e.target.value)}
+                            placeholder="Filter district / mandi / variety..."
+                            className="flex-1 min-w-[140px] rounded-lg border border-stone-300 px-2.5 py-1 text-[11px] text-stone-800"
+                          />
+                        </div>
+                        <div className="max-h-52 overflow-y-auto border border-stone-200 rounded-lg">
+                          <table className="w-full text-[11px]">
+                            <thead className="bg-stone-50 border-b border-stone-200 text-stone-500 sticky top-0">
+                              <tr>
+                                <th className="p-2 text-left">Date</th>
+                                <th className="p-2 text-left">District / Market</th>
+                                <th className="p-2 text-left">Crop / Grade</th>
+                                <th className="p-2 text-right">Min–Max / Modal (₹/q)</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-stone-100">
+                              {filteredOfficial.length === 0 ? (
+                                <tr>
+                                  <td colSpan={4} className="p-3 text-center text-stone-500">
+                                    No verified AGMARKNET rows match the current filter.
+                                  </td>
+                                </tr>
+                              ) : (
+                                filteredOfficial.slice(0, 20).map((r, i) => (
+                                  <tr key={r.sourceRecordId || i}>
+                                    <td className="p-2 font-mono whitespace-nowrap">{r.arrivalDate || r.date}</td>
+                                    <td className="p-2 text-stone-700">
+                                      <div className="font-medium text-stone-900">{r.market}</div>
+                                      <div className="text-[10px] text-stone-500">{r.district}</div>
+                                    </td>
+                                    <td className="p-2 text-stone-700">
+                                      <div>{r.commodity}</div>
+                                      <div className="text-[10px] text-stone-500">
+                                        {r.variety || 'Other'} · {r.grade || 'Not Specified'}
+                                      </div>
+                                    </td>
+                                    <td className="p-2 text-right font-mono tabular-nums whitespace-nowrap">
+                                      <div className="font-semibold text-stone-900">
+                                        ₹{r.modalPrice.toLocaleString('en-IN')}
+                                      </div>
+                                      <div className="text-[10px] text-stone-500">
+                                        ₹{r.minPrice.toLocaleString('en-IN')}–₹{r.maxPrice.toLocaleString('en-IN')}
+                                      </div>
+                                    </td>
+                                  </tr>
+                                ))
+                              )}
+                            </tbody>
+                          </table>
+                        </div>
+                        {agmarknetSync.sourceAttribution && (
+                          <div className="text-[10px] text-stone-500">
+                            Source: {agmarknetSync.sourceAttribution}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
               ) : (
                 <p className="text-xs text-stone-500 leading-relaxed">

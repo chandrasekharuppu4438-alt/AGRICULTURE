@@ -147,7 +147,7 @@ export const DISTRICTS: DistrictInfo[] = [
     lat: 13.2172,
     lon: 79.1003,
     mandis: ['Chittoor Mango & Veg Yard', 'Tirupati Market'],
-    agmarknetAliases: ['Chittoor', 'Tirupati'],
+    agmarknetAliases: ['Chittoor', 'Tirupati', 'Tirupathi'],
   },
   {
     name: 'Prakasam',

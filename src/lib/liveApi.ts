@@ -12,17 +12,42 @@ import type {
   ProcurementSeasonalResponse,
 } from './procurementTypes';
 
+export interface AgriWeatherAdvisory {
+  heatStressLevel: 'LOW' | 'MODERATE' | 'HIGH' | 'SEVERE';
+  coldStressFlag: boolean;
+  humidityFungalRisk: 'LOW' | 'MODERATE' | 'HIGH';
+  rainfall7dTotalMm: number;
+  rainfallTrend: 'DRY' | 'LIGHT_SHOWERS' | 'MODERATE_RAIN' | 'HEAVY_RAIN';
+  harvestWindowSuitability: 'FAVORABLE' | 'CAUTION' | 'UNFAVORABLE';
+  windDirectionCompass: string | null;
+  cropAlerts: string[];
+  summary: string;
+  disclaimer: string;
+}
+
 export interface LiveWeatherResponse {
   district: string;
   state: StateName;
+  coordinates?: { lat: number; lon: number };
+  timezone?: string;
   source: 'OPEN_METEO_LIVE';
+  sourceAttribution?: string;
+  fetchedAtUtc?: string;
+  displayTimeIst?: string;
   cached?: boolean;
+  stale?: boolean;
+  warning?: string;
   current: {
     time: string;
     tempC: number;
     humidityPct: number;
     precipitationMm: number;
     windKmh: number;
+    windDirectionDeg?: number | null;
+    windDirectionCompass?: string | null;
+    cloudCoverPct?: number | null;
+    soilMoisture0to1?: number | null;
+    soilMoisture1to3?: number | null;
     weatherCode: number;
   };
   daily: {
@@ -32,18 +57,56 @@ export interface LiveWeatherResponse {
     tempMinC: number;
     rainfallMm: number;
     rainProbPct: number;
+    windMaxKmh?: number | null;
+    windDirectionDominantDeg?: number | null;
   }[];
+  agriAdvisory?: AgriWeatherAdvisory;
 }
 
 export interface ArchiveWeatherResponse {
   district: string;
   state: StateName;
+  coordinates?: { lat: number; lon: number };
   source: 'OPEN_METEO_ARCHIVE';
+  sourceAttribution?: string;
+  fetchedAtUtc?: string;
+  displayTimeIst?: string;
   cached?: boolean;
+  stale?: boolean;
+  warning?: string;
   startDate: string;
   endDate: string;
   count: number;
+  missingDaysExcluded?: number;
+  duplicateDatesRemoved?: number;
   points: WeatherArchivePoint[];
+}
+
+export interface ArrivalAnalyticsSummary {
+  arrivalsAvailable: boolean;
+  message: string;
+  recordsWithArrivals: number;
+  totalRecordsEvaluated: number;
+  totalArrivalsTonnes: number | null;
+  dailyArrivals: { date: string; totalTonnes: number; marketCount: number }[];
+  cropWiseArrivals: { commodity: string; totalTonnes: number; avgModalPrice: number; recordCount: number }[];
+  districtWiseArrivals: { district: string; totalTonnes: number; avgModalPrice: number; recordCount: number }[];
+  marketWiseArrivals: { market: string; district: string; totalTonnes: number; avgModalPrice: number; recordCount: number }[];
+  priceArrivalCorrelation: { pearsonR: number; sampleSize: number; note: string } | null;
+}
+
+export interface VerifiedAgmarknetRow extends AgmarknetOverlayRow {
+  sourceRecordId?: string;
+  canonicalDistrict?: string;
+  canonicalCommodity?: string;
+  variety?: string;
+  grade?: string;
+  arrivalDate?: string;
+  arrivalQty?: number | null;
+  arrivalUnit?: 'Tonnes' | 'Quintals' | null;
+  unit?: string;
+  lastUpdatedUtc?: string;
+  lastUpdatedIst?: string;
 }
 
 export interface AgmarknetSyncResponse {
@@ -54,11 +117,12 @@ export interface AgmarknetSyncResponse {
   cached?: boolean;
   stale?: boolean;
   warning?: string;
+  errorCode?: string;
   freshnessMinutes?: number;
   latestRecordDate?: string | null;
   totalStateRecords?: number;
   matchedCount?: number;
-  matchedRecords?: AgmarknetOverlayRow[];
+  matchedRecords?: VerifiedAgmarknetRow[];
   targetCropCoverage?: {
     tomato: number;
     onion: number;
@@ -66,8 +130,22 @@ export interface AgmarknetSyncResponse {
     paddy: number;
     maize: number;
   };
-  stateSampleRecords?: (AgmarknetOverlayRow & { variety?: string })[];
+  arrivalAnalytics?: ArrivalAnalyticsSummary;
+  ingestionSummary?: {
+    batchId: string;
+    persistedToFirestore: boolean;
+    rawCount: number;
+    validCount: number;
+    rejectedCount: number;
+    insertedCount: number;
+    duplicateCount: number;
+    ingestedAtUtc: string;
+    ingestedAtIst: string;
+  };
+  stateSampleRecords?: VerifiedAgmarknetRow[];
   syncedAt?: string;
+  lastUpdatedUtc?: string;
+  lastUpdatedIst?: string;
   error?: string;
 }
 
