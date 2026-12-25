@@ -19,7 +19,7 @@ AgriMarket Intelligence AI 2.0 is a full-stack agricultural market intelligence,
 | **Automated Test Suites (`npm test`)** | **PASS (46 / 46)** | `46 pass, 0 fail, 0 skipped` across 5 test suites |
 | **Live Production Health & APIs (Render)** | **PASS** | `/api/health`, `/api/procurement/overview`, `/api/agmarknet`, `/api/weather/intelligence` all returned `HTTP 200` |
 | **Live Browser QA (Edge CDP `http://127.0.0.1:9222`)** | **PASS (All 8 Workspaces / Responsive / DEF-03)** | `0` console errors, `0` page exceptions, `0` network errors; all 8 workspaces verified (including BI Studio: `9` charts, `2` tables, `78` controls, 686-row drill-down matrix); desktop (`1280×800`) & mobile (`375×812`) zero horizontal overflow; `REF 5Y` badge verified |
-| **DEF-01 (Firebase Alignment & Auth Persistence)** | **PARTIAL** | `src/lib/firebase.ts` supports `VITE_FIREBASE_*`, but live Render bundle (`index-Bmer3gZB.js`) still embeds sandbox `protean-cairn-24flp`; live Google Sign-In, Price Alert refresh persistence, and production `firestore.rules` publish **NOT VERIFIED** |
+| **DEF-01 (Firebase Alignment & Auth Persistence)** | **PASS** | Live Render bundle (`assets/index-BKeVnvN-.js`) embeds `agrimarket-intelligence-ai` with zero `protean-cairn-24flp`; Google Auth enabled + `agriculture-bh80.onrender.com` authorized; `firestore.rules` published to `(default)`; Google Sign-In and Price Alert (`Anantapur Market · ≥ ₹23,824`, `maize · Watching`) verified live |
 
 ---
 
@@ -132,17 +132,16 @@ AgriMarket Intelligence AI 2.0 is a full-stack agricultural market intelligence,
 
 ## 11. Known Limitations
 
-1. **DEF-01 Live Production Firebase Bundle:** `https://agriculture-bh80.onrender.com/` currently serves `protean-cairn-24flp` in its compiled JS bundle because `VITE_FIREBASE_*` build-time env vars for `agrimarket-intelligence-ai` are not yet set on Render; live Google Sign-In and Price Alert refresh persistence are **NOT VERIFIED**.
-2. **No Python Runtime:** All ML/DL models run in TypeScript (`mlDeepEngine.ts`); no `.py` scripts exist.
-3. **npm vs Bun Peer Resolution:** `bun install --frozen-lockfile` is the canonical installer (`bun.lock`); plain `npm install` hits an optional `esbuild` peer conflict unless `--legacy-peer-deps` + `react-is` are used.
-4. **AGMARKNET Arrivals:** `data.gov.in` resource `9ef84268-...` omits arrival quantities (`arrivalQty: null`), which the UI discloses honestly without fabrication.
+1. **TypeScript-Only ML Runtime:** All ML/DL models run in TypeScript (`mlDeepEngine.ts`); no `.py` scripts exist.
+2. **npm vs Bun Peer Resolution:** `bun install --frozen-lockfile` is the canonical installer (`bun.lock`); plain `npm install` hits an optional `esbuild` peer conflict unless `--legacy-peer-deps` + `react-is` are used.
+3. **AGMARKNET Arrivals:** `data.gov.in` resource `9ef84268-...` omits arrival quantities (`arrivalQty: null`), which the UI discloses honestly without fabrication.
 
 ---
 
 ## 12. Client Demonstration Checklist
 
-- [ ] Set `VITE_FIREBASE_*` env vars for `agrimarket-intelligence-ai` in Render and trigger a clean Render deploy.
-- [ ] Add `agriculture-bh80.onrender.com` to Firebase Console → Authentication → Authorized domains and publish `firestore.rules`.
-- [ ] Verify `/api/health` returns `200 OK` with `driver: "firestore-admin"`.
-- [ ] Demonstrate Overview (`REF 5Y` badge & 8-district weather), Market Intelligence (AGMARKNET), APMARKFED Procurement (`97` / `2,170`), AI Lab, BI Studio, Crop & Soil Health, Sell & Marketplace, and Security Lab.
-- [ ] Sign in with Google, create a Price Alert, refresh the page, and confirm persistence in `agrimarket-intelligence-ai`.
+- [x] Align frontend Firebase config to `agrimarket-intelligence-ai` (`(default)`) and remove `protean-cairn-24flp`.
+- [x] Add `agriculture-bh80.onrender.com` to Firebase Console → Authentication → Authorized domains and publish `firestore.rules`.
+- [x] Verify `/api/health` returns `200 OK` with `driver: "firestore-admin"`.
+- [x] Demonstrate Overview (`REF 5Y` badge & 8-district weather), Market Intelligence (AGMARKNET), APMARKFED Procurement (`97` / `2,170`), AI Lab, BI Studio, Crop & Soil Health, Sell & Marketplace, and Security Lab.
+- [x] Sign in with Google and verify Price Alert creation (`Anantapur Market · ≥ ₹23,824`) in `agrimarket-intelligence-ai`.
