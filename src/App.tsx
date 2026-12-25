@@ -27,6 +27,7 @@ import {
   getDistrictsByState,
 } from './data/masterData';
 import { Lang, t } from './data/i18n';
+import { getCommodityImage } from './data/commodityImages';
 import {
   AgmarknetOverlayRow,
   buildReferenceSeries,
@@ -881,17 +882,24 @@ function AgriMarketApp() {
 
                 <label className="space-y-1">
                   <span className="text-[11px] font-medium text-stone-500">{t(lang, 'commodity')}</span>
-                  <select
-                    value={commodityId}
-                    onChange={(e) => setCommodityId(e.target.value)}
-                    className="w-full rounded-lg border border-stone-300 bg-white px-3 py-2 font-semibold text-stone-900 focus:outline-none focus:border-[#0F5132]"
-                  >
-                    {COMMODITIES.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {lang === 'te' ? `${c.teluguName} (${c.name})` : `${c.name} · ${c.teluguName}`}
-                      </option>
-                    ))}
-                  </select>
+                  <div className="flex items-center gap-2">
+                    <img
+                      src={getCommodityImage(commodityId)}
+                      alt={activeCommodity.name}
+                      className="w-9 h-9 rounded-lg object-cover border border-stone-200 shrink-0 bg-stone-100"
+                    />
+                    <select
+                      value={commodityId}
+                      onChange={(e) => setCommodityId(e.target.value)}
+                      className="w-full rounded-lg border border-stone-300 bg-white px-3 py-2 font-semibold text-stone-900 focus:outline-none focus:border-[#0F5132]"
+                    >
+                      {COMMODITIES.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {lang === 'te' ? `${c.teluguName} (${c.name})` : `${c.name} · ${c.teluguName}`}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
                 </label>
               </div>
 

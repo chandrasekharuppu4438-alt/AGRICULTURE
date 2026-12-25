@@ -26,6 +26,7 @@ import {
 import { LiveWeatherResponse, requestExecutiveBrief, weatherCodeToLabel } from '../lib/liveApi';
 import { PriceAlertDoc } from '../lib/firestoreRepo';
 import heroAgricultureImg from '../assets/images/hero_ap_ts_agriculture_1798051120907.jpg';
+import { getCommodityImage } from '../data/commodityImages';
 
 interface OverviewSectionProps {
   lang: Lang;
@@ -193,22 +194,29 @@ export const OverviewSection: React.FC<OverviewSectionProps> = ({
         )}
         <div className="absolute inset-0 bg-gradient-to-r from-[#092416]/95 via-[#092416]/80 to-[#092416]/40" />
         <div className="relative z-10 p-6 md:p-7 flex flex-col lg:flex-row lg:items-end justify-between gap-5">
-          <div className="space-y-2 max-w-2xl">
-            <div className="flex flex-wrap items-center gap-2 text-xs text-amber-200/95 font-medium tracking-wide">
-              <span>{stateName}</span>
-              <span aria-hidden="true">·</span>
-              <span>{lang === 'te' ? district.teluguName : district.name}</span>
-              <span aria-hidden="true">·</span>
-              <span>{mandi}</span>
+          <div className="flex items-start gap-4 max-w-2xl">
+            <img
+              src={getCommodityImage(commodity.id)}
+              alt={`${commodity.name} (${commodity.teluguName})`}
+              className="w-16 h-16 md:w-20 md:h-20 rounded-xl object-cover border-2 border-white/30 shadow-md shrink-0 bg-emerald-950"
+            />
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center gap-2 text-xs text-amber-200/95 font-medium tracking-wide">
+                <span>{stateName}</span>
+                <span aria-hidden="true">·</span>
+                <span>{lang === 'te' ? district.teluguName : district.name}</span>
+                <span aria-hidden="true">·</span>
+                <span>{mandi}</span>
+              </div>
+              <h1 className="text-2xl md:text-3xl font-bold text-white font-display tracking-tight">
+                {lang === 'te'
+                  ? `${commodity.teluguName} (${commodity.name}) మార్కెట్ ఇంటెలిజెన్స్`
+                  : `${commodity.name} · ${commodity.teluguName} Market Desk`}
+              </h1>
+              <p className="text-xs md:text-sm text-emerald-100/90 leading-relaxed max-w-xl">
+                {t(lang, 'provenanceBody')}
+              </p>
             </div>
-            <h1 className="text-2xl md:text-3xl font-bold text-white font-display tracking-tight">
-              {lang === 'te'
-                ? `${commodity.teluguName} (${commodity.name}) మార్కెట్ ఇంటెలిజెన్స్`
-                : `${commodity.name} · ${commodity.teluguName} Market Desk`}
-            </h1>
-            <p className="text-xs md:text-sm text-emerald-100/90 leading-relaxed max-w-xl">
-              {t(lang, 'provenanceBody')}
-            </p>
           </div>
           <div className="flex flex-wrap items-center gap-2.5 shrink-0">
             <button
