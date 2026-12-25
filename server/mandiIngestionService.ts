@@ -6,6 +6,7 @@ import type { FirestoreDocumentStore } from './firestoreRepository.ts';
 export const MANDI_COLLECTIONS = {
   rawBatches: 'server_mandi_raw_batches',
   normalizedRecords: 'server_mandi_records',
+  legacyVerifiedAlias: 'mandi_prices_verified',
   ingestionLogs: 'server_mandi_ingestion_logs',
 } as const;
 
@@ -476,6 +477,14 @@ export function classifyAgmarknetHttpFailure(
       code: 'RATE_LIMITED',
       retryable: true,
       message: 'data.gov.in AGMARKNET rate limit reached (HTTP 429). Please retry after 60 seconds.',
+    };
+  }
+  if (status === 504) {
+    return {
+      httpStatus: 504,
+      code: 'TIMEOUT',
+      retryable: true,
+      message: 'data.gov.in AGMARKNET upstream gateway timed out (HTTP 504). Please retry shortly.',
     };
   }
   if (status >= 500) {
@@ -982,6 +991,88 @@ export class MandiIngestionService {
         return true;
       })
       .sort((a, b) => b.arrivalDate.localeCompare(a.arrivalDate) || b.modalPrice - a.modalPrice);
+  }
+
+  public async getLatestVerifiedSnapshot(
+    state: StateName,
+    options?: { includeAllDates?: boolean }
+  ): Promise<{
+    records: VerifiedMandiRecord[];
+    snapshotTimestampUtc: string;
+    snapshotTimestampIst: string;
+    latestRecordDate: string | null;
+    sourceCollection: string;
+  } | null> {
+    let sourceCollection: string = MANDI_COLLECTIONS.normalizedRecords;
+    let persisted = await this.queryVerifiedRecords({ state });
+
+    // Also check legacy/alias collection 'mandi_prices_verified' if primary collection is empty
+    if (persisted.length === 0 && this.store) {
+      try {
+        const legacyDocs = await this.store.queryEqual<VerifiedMandiRecord & Record<string, unknown>>(
+          MANDI_COLLECTIONS.legacyVerifiedAlias,
+          'state',
+          state
+        );
+        if (legacyDocs.length > 0) {
+          sourceCollection = MANDI_COLLECTIONS.legacyVerifiedAlias;
+          persisted = legacyDocs
+            .map((d) => d.data)
+            .sort((a, b) => String(b.arrivalDate || '').localeCompare(String(a.arrivalDate || '')) || (b.modalPrice || 0) - (a.modalPrice || 0));
+        }
+      } catch {
+        // Ignore if alias collection is absent
+      }
+    }
+
+    // Strict validation: never return malformed or fabricated entries
+    const valid = persisted.filter(
+      (r) =>
+        Boolean(r) &&
+        typeof r.arrivalDate === 'string' &&
+        /^\d{4}-\d{2}-\d{2}$/.test(r.arrivalDate) &&
+        typeof r.modalPrice === 'number' &&
+        Number.isFinite(r.modalPrice) &&
+        r.modalPrice > 0 &&
+        typeof r.district === 'string' &&
+        r.district.trim().length > 0 &&
+        typeof r.market === 'string' &&
+        r.market.trim().length > 0 &&
+        typeof r.commodity === 'string' &&
+        r.commodity.trim().length > 0
+    );
+
+    if (valid.length === 0) {
+      return null;
+    }
+
+    const latestRecordDate = valid[0].arrivalDate;
+    const snapshotRecords = options?.includeAllDates
+      ? valid
+      : valid.filter((r) => r.arrivalDate === latestRecordDate);
+
+    // Derive exact snapshot timestamp from the persisted verified records (never Date.now())
+    let latestTimestampMs = 0;
+    let snapshotTimestampUtc = '';
+    for (const rec of snapshotRecords) {
+      const candidate = rec.lastUpdatedUtc || `${rec.arrivalDate}T00:00:00.000Z`;
+      const parsedMs = Date.parse(candidate);
+      if (Number.isFinite(parsedMs) && parsedMs > latestTimestampMs) {
+        latestTimestampMs = parsedMs;
+        snapshotTimestampUtc = new Date(parsedMs).toISOString();
+      }
+    }
+    if (!snapshotTimestampUtc) {
+      snapshotTimestampUtc = `${latestRecordDate}T00:00:00.000Z`;
+    }
+
+    return {
+      records: snapshotRecords,
+      snapshotTimestampUtc,
+      snapshotTimestampIst: formatUtcToIst(snapshotTimestampUtc),
+      latestRecordDate,
+      sourceCollection,
+    };
   }
 
   public async listIngestionLogs(limit = 25): Promise<MandiIngestionLogRecord[]> {

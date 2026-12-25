@@ -1,10 +1,36 @@
 import { initializeApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
-import firebaseConfig from '../../firebase-applet-config.json';
+import defaultFirebaseConfig from '../../firebase-applet-config.json';
 
-const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+const envProjectId = (import.meta.env.VITE_FIREBASE_PROJECT_ID || '').trim();
+const envApiKey = (import.meta.env.VITE_FIREBASE_API_KEY || '').trim();
+const envAppId = (import.meta.env.VITE_FIREBASE_APP_ID || '').trim();
+const useEnvFirebaseConfig = Boolean(envProjectId && envApiKey && envAppId);
+
+const resolvedFirebaseConfig = useEnvFirebaseConfig
+  ? {
+      projectId: envProjectId,
+      apiKey: envApiKey,
+      appId: envAppId,
+      authDomain:
+        (import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || '').trim() ||
+        `${envProjectId}.firebaseapp.com`,
+      storageBucket:
+        (import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || '').trim() ||
+        `${envProjectId}.firebasestorage.app`,
+      messagingSenderId: (import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || '').trim(),
+      measurementId: (import.meta.env.VITE_FIREBASE_MEASUREMENT_ID || '').trim(),
+      firestoreDatabaseId:
+        (import.meta.env.VITE_FIREBASE_DATABASE_ID || '').trim() || '(default)',
+    }
+  : defaultFirebaseConfig;
+
+export const activeFirebaseProjectId = resolvedFirebaseConfig.projectId;
+export const activeFirebaseDatabaseId = resolvedFirebaseConfig.firestoreDatabaseId || '(default)';
+
+const app = initializeApp(resolvedFirebaseConfig);
+export const db = getFirestore(app, activeFirebaseDatabaseId);
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 

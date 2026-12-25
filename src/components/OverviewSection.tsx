@@ -92,6 +92,8 @@ export const OverviewSection: React.FC<OverviewSectionProps> = ({
       ? 'AGMARKNET LIVE'
       : 'REF 5Y';
 
+  const arrivalsSourceLabel = latestRow?.priceSource === 'MANUAL_USER' ? 'USER' : 'REF 5Y';
+
   const handleGenerateBrief = async () => {
     setBriefLoading(true);
     setBriefError(null);
@@ -281,9 +283,12 @@ export const OverviewSection: React.FC<OverviewSectionProps> = ({
         </div>
 
         <div className="bg-white border border-stone-200 rounded-xl p-5 space-y-2">
-          <div className="flex items-center justify-between text-xs text-stone-500">
-            <span>{t(lang, 'arrivalsToday')}</span>
-            <span className="font-mono text-[11px] text-stone-500">{latestRow?.date}</span>
+          <div className="flex items-center justify-between gap-2 text-xs text-stone-500">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span>{t(lang, 'arrivalsToday')}</span>
+              <span className="font-mono text-[11px] font-semibold text-emerald-800">{arrivalsSourceLabel}</span>
+            </div>
+            <span className="font-mono text-[11px] text-stone-500 shrink-0">{latestRow?.date}</span>
           </div>
           <div className="flex items-baseline gap-2">
             <span className="text-2xl font-bold font-mono tabular-nums text-stone-900">

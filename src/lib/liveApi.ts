@@ -115,7 +115,15 @@ export interface AgmarknetSyncResponse {
   sourceAttribution?: string;
   filterUsed?: string;
   cached?: boolean;
+  isLiveFetch?: boolean;
   stale?: boolean;
+  fallbackUsed?: boolean;
+  fallbackSource?: 'MEMORY_CACHE' | 'FIRESTORE_VERIFIED_SNAPSHOT';
+  snapshotTimestampUtc?: string;
+  snapshotTimestampIst?: string;
+  staleNotice?: string;
+  upstreamErrorCode?: string;
+  snapshotAvailable?: boolean;
   warning?: string;
   errorCode?: string;
   freshnessMinutes?: number;

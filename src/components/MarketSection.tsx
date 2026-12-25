@@ -503,20 +503,59 @@ export const MarketSection: React.FC<MarketSectionProps> = ({
                       {agmarknetSync.error}
                     </div>
                   ) : (
-                    <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-950 space-y-1.5">
+                    <div
+                      className={`p-3 rounded-lg border space-y-1.5 ${
+                        agmarknetSync.stale || agmarknetSync.fallbackUsed
+                          ? 'bg-amber-50 border-amber-300 text-amber-950'
+                          : 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                      }`}
+                    >
+                      {(agmarknetSync.stale || agmarknetSync.fallbackUsed) && (
+                        <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold text-amber-900">
+                          <span className="font-mono uppercase tracking-wide px-1.5 py-0.5 rounded bg-amber-200/80 text-amber-950">
+                            {agmarknetSync.fallbackSource === 'FIRESTORE_VERIFIED_SNAPSHOT'
+                              ? 'CACHED FIRESTORE FALLBACK · NOT LIVE'
+                              : 'STALE CACHE FALLBACK · NOT LIVE'}
+                          </span>
+                          <span>
+                            Snapshot timestamp:{' '}
+                            <span className="font-mono">
+                              {agmarknetSync.snapshotTimestampIst || agmarknetSync.lastUpdatedIst || agmarknetSync.syncedAt}
+                            </span>
+                          </span>
+                        </div>
+                      )}
                       <div>
-                        Synced {agmarknetSync.totalStateRecords || 0} {stateName} rows via{' '}
+                        {agmarknetSync.stale || agmarknetSync.fallbackUsed ? 'Loaded' : 'Synced'}{' '}
+                        {agmarknetSync.totalStateRecords || 0} {stateName} rows via{' '}
                         <span className="font-mono">{agmarknetSync.filterUsed}</span> ·{' '}
                         <strong>{agmarknetSync.matchedCount || 0} matched</strong> for {district.name} / {commodity.name}.
                       </div>
-                      <div className="text-[11px] text-emerald-800/90 font-mono">
+                      <div
+                        className={`text-[11px] font-mono ${
+                          agmarknetSync.stale || agmarknetSync.fallbackUsed
+                            ? 'text-amber-900/90'
+                            : 'text-emerald-800/90'
+                        }`}
+                      >
                         {agmarknetSync.latestRecordDate ? `Latest record: ${agmarknetSync.latestRecordDate} · ` : ''}
-                        {agmarknetSync.lastUpdatedIst ? `${agmarknetSync.lastUpdatedIst} · ` : ''}
-                        {agmarknetSync.cached ? `Cache (${agmarknetSync.freshnessMinutes ?? 0}m old)` : 'Live fetch'}
-                        {agmarknetSync.stale ? ' · STALE FALLBACK' : ''}
+                        {agmarknetSync.snapshotTimestampIst || agmarknetSync.lastUpdatedIst
+                          ? `${agmarknetSync.snapshotTimestampIst || agmarknetSync.lastUpdatedIst} · `
+                          : ''}
+                        {agmarknetSync.stale || agmarknetSync.fallbackUsed
+                          ? `Verified cached snapshot (${agmarknetSync.freshnessMinutes ?? 0}m old)`
+                          : agmarknetSync.cached
+                          ? `Cache (${agmarknetSync.freshnessMinutes ?? 0}m old)`
+                          : 'Live fetch'}
                       </div>
                       {agmarknetSync.targetCropCoverage && (
-                        <div className="text-[11px] text-emerald-900/90 flex flex-wrap gap-x-3 gap-y-0.5 font-mono">
+                        <div
+                          className={`text-[11px] flex flex-wrap gap-x-3 gap-y-0.5 font-mono ${
+                            agmarknetSync.stale || agmarknetSync.fallbackUsed
+                              ? 'text-amber-950/90'
+                              : 'text-emerald-900/90'
+                          }`}
+                        >
                           <span>Tomato: {agmarknetSync.targetCropCoverage.tomato}</span>
                           <span>Onion: {agmarknetSync.targetCropCoverage.onion}</span>
                           <span>Dry Chilli: {agmarknetSync.targetCropCoverage.dryChilli}</span>
@@ -524,8 +563,10 @@ export const MarketSection: React.FC<MarketSectionProps> = ({
                           <span>Maize: {agmarknetSync.targetCropCoverage.maize}</span>
                         </div>
                       )}
-                      {agmarknetSync.warning && (
-                        <div className="text-[11px] text-amber-800 font-sans">{agmarknetSync.warning}</div>
+                      {(agmarknetSync.staleNotice || agmarknetSync.warning) && (
+                        <div className="text-[11px] text-amber-900 font-sans leading-relaxed">
+                          {agmarknetSync.staleNotice || agmarknetSync.warning}
+                        </div>
                       )}
                     </div>
                   )}

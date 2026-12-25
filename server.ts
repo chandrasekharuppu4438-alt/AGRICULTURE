@@ -166,6 +166,10 @@ export interface CreateAppOptions {
   storeFilePath?: string;
   dataStoreDir?: string;
   skipFrontend?: boolean;
+  agmarknetFetcher?: (
+    url: string,
+    timeoutMs?: number
+  ) => Promise<{ ok: boolean; status: number; data: unknown }>;
   rateLimitOverrides?: {
     windowMs?: number;
     authMax?: number;
@@ -970,7 +974,18 @@ export async function createApp(options: CreateAppOptions = {}) {
       normalized: VerifiedMandiRecord[],
       filterUsed: string,
       fetchedAt: number,
-      meta: { cached: boolean; stale?: boolean; warning?: string; ingestionSummary?: IngestionSummary }
+      meta: {
+        cached: boolean;
+        stale?: boolean;
+        fallbackUsed?: boolean;
+        fallbackSource?: 'MEMORY_CACHE' | 'FIRESTORE_VERIFIED_SNAPSHOT';
+        snapshotTimestampUtc?: string;
+        snapshotTimestampIst?: string;
+        staleNotice?: string;
+        upstreamErrorCode?: string;
+        warning?: string;
+        ingestionSummary?: IngestionSummary;
+      }
     ) => {
       const marketLower = market.toLowerCase();
       const matched = normalized.filter((row) => {
@@ -987,6 +1002,8 @@ export async function createApp(options: CreateAppOptions = {}) {
       const targetCropCoverage = computeTargetCropCoverage(normalized);
       const arrivalAnalytics = computeArrivalAnalytics(matched.length > 0 ? matched : normalized);
       const comparisons = computeVerifiedComparisons(matched.length > 0 ? matched : normalized);
+      const effectiveTimestampUtc = meta.snapshotTimestampUtc || new Date(fetchedAt).toISOString();
+      const effectiveTimestampIst = meta.snapshotTimestampIst || formatUtcToIst(effectiveTimestampUtc);
 
       return {
         configured: true,
@@ -994,7 +1011,14 @@ export async function createApp(options: CreateAppOptions = {}) {
         sourceAttribution: AGMARKNET_SOURCE_ATTRIBUTION,
         filterUsed,
         cached: meta.cached,
+        isLiveFetch: !meta.cached && !meta.stale && !meta.fallbackUsed,
         ...(meta.stale ? { stale: true } : {}),
+        ...(meta.fallbackUsed ? { fallbackUsed: true } : {}),
+        ...(meta.fallbackSource ? { fallbackSource: meta.fallbackSource } : {}),
+        ...(meta.snapshotTimestampUtc ? { snapshotTimestampUtc: meta.snapshotTimestampUtc } : {}),
+        ...(meta.snapshotTimestampIst ? { snapshotTimestampIst: meta.snapshotTimestampIst } : {}),
+        ...(meta.staleNotice ? { staleNotice: meta.staleNotice } : {}),
+        ...(meta.upstreamErrorCode ? { upstreamErrorCode: meta.upstreamErrorCode } : {}),
         ...(meta.warning ? { warning: meta.warning } : {}),
         freshnessMinutes: Math.max(0, Math.round((Date.now() - fetchedAt) / 60000)),
         latestRecordDate,
@@ -1008,9 +1032,9 @@ export async function createApp(options: CreateAppOptions = {}) {
         priceMovement: comparisons.priceMovement,
         ...(meta.ingestionSummary ? { ingestionSummary: meta.ingestionSummary } : {}),
         stateSampleRecords: normalized.slice(0, 50),
-        syncedAt: new Date(fetchedAt).toISOString(),
-        lastUpdatedUtc: new Date(fetchedAt).toISOString(),
-        lastUpdatedIst: formatUtcToIst(fetchedAt),
+        syncedAt: effectiveTimestampUtc,
+        lastUpdatedUtc: effectiveTimestampUtc,
+        lastUpdatedIst: effectiveTimestampIst,
       };
     };
 
@@ -1024,13 +1048,67 @@ export async function createApp(options: CreateAppOptions = {}) {
       );
     }
 
+    const resolveStaleFallback = async (
+      classified: ReturnType<typeof classifyAgmarknetHttpFailure>
+    ) => {
+      if (cachedEntry && cachedEntry.data.records.length > 0) {
+        const snapshotUtc = new Date(cachedEntry.fetchedAt).toISOString();
+        const snapshotIst = formatUtcToIst(cachedEntry.fetchedAt);
+        const staleNotice = `Upstream data.gov.in unavailable (${classified.code}). Serving cached verified AGMARKNET snapshot from ${snapshotIst} (not a fresh live fetch).`;
+        return buildAgmarknetPayload(
+          cachedEntry.data.records,
+          cachedEntry.data.filterUsed,
+          cachedEntry.fetchedAt,
+          {
+            cached: true,
+            stale: true,
+            fallbackUsed: true,
+            fallbackSource: 'MEMORY_CACHE',
+            snapshotTimestampUtc: snapshotUtc,
+            snapshotTimestampIst: snapshotIst,
+            staleNotice,
+            upstreamErrorCode: classified.code,
+            warning: `${classified.message} ${staleNotice}`,
+            ingestionSummary: cachedEntry.data.ingestionSummary,
+          }
+        );
+      }
+
+      const firestoreSnapshot = await mandiIngestionService.getLatestVerifiedSnapshot(state, {
+        includeAllDates: Boolean(fromDate || toDate),
+      });
+      if (firestoreSnapshot && firestoreSnapshot.records.length > 0) {
+        const snapshotMs = Date.parse(firestoreSnapshot.snapshotTimestampUtc) || Date.now();
+        const staleNotice = `Upstream data.gov.in unavailable (${classified.code}). Serving latest verified Firestore snapshot (${firestoreSnapshot.sourceCollection}) captured at ${firestoreSnapshot.snapshotTimestampIst} (not a fresh live fetch).`;
+        return buildAgmarknetPayload(
+          firestoreSnapshot.records,
+          `firestore_snapshot:${firestoreSnapshot.sourceCollection}`,
+          snapshotMs,
+          {
+            cached: true,
+            stale: true,
+            fallbackUsed: true,
+            fallbackSource: 'FIRESTORE_VERIFIED_SNAPSHOT',
+            snapshotTimestampUtc: firestoreSnapshot.snapshotTimestampUtc,
+            snapshotTimestampIst: firestoreSnapshot.snapshotTimestampIst,
+            staleNotice,
+            upstreamErrorCode: classified.code,
+            warning: `${classified.message} ${staleNotice}`,
+          }
+        );
+      }
+
+      return null;
+    };
+
+    const fetcher = options.agmarknetFetcher ?? fetchJsonWithTimeout;
     const tryQuery = async (stateFilterParam: string) => {
       const url = new URL(`https://api.data.gov.in/resource/${AGMARKNET_RESOURCE_ID}`);
       url.searchParams.set('api-key', apiKey);
       url.searchParams.set('format', 'json');
       url.searchParams.set('limit', '500');
       url.searchParams.set(stateFilterParam, state);
-      return fetchJsonWithTimeout(url.toString(), 14000);
+      return fetcher(url.toString(), 14000);
     };
 
     try {
@@ -1045,6 +1123,7 @@ export async function createApp(options: CreateAppOptions = {}) {
         attempt.status !== 429 &&
         attempt.status !== 401 &&
         attempt.status !== 403 &&
+        attempt.status !== 504 &&
         (!attempt.ok || rawRecords.length === 0)
       ) {
         attempt = await tryQuery('filters[state]');
@@ -1065,16 +1144,11 @@ export async function createApp(options: CreateAppOptions = {}) {
           errorDetail: classified.message,
         });
 
-        if (cachedEntry) {
-          return res.json(
-            buildAgmarknetPayload(cachedEntry.data.records, cachedEntry.data.filterUsed, cachedEntry.fetchedAt, {
-              cached: true,
-              stale: true,
-              warning: `${classified.message} Serving last verified cached AGMARKNET snapshot.`,
-              ingestionSummary: cachedEntry.data.ingestionSummary,
-            })
-          );
+        const fallbackPayload = await resolveStaleFallback(classified);
+        if (fallbackPayload) {
+          return res.json(fallbackPayload);
         }
+
         if (attempt.status === 429) {
           res.setHeader('Retry-After', '60');
         }
@@ -1082,30 +1156,54 @@ export async function createApp(options: CreateAppOptions = {}) {
           configured: true,
           source: 'DATA_GOV_AGMARKNET',
           sourceAttribution: AGMARKNET_SOURCE_ATTRIBUTION,
+          cached: false,
+          stale: false,
+          isLiveFetch: false,
+          fallbackUsed: false,
+          snapshotAvailable: false,
           errorCode: classified.code,
           rateLimited: attempt.status === 429,
-          error: classified.message,
+          error: `${classified.message} No verified Firestore mandi snapshot is currently available for ${state}.`,
+          arrivalAnalytics: computeArrivalAnalytics([]),
           requestId: res.locals.requestId,
           records: [],
+          matchedRecords: [],
         });
       }
 
       if (!rawPayload || !Array.isArray(rawPayload.records)) {
+        const malformed = {
+          httpStatus: 502,
+          code: 'MALFORMED_RESPONSE' as const,
+          retryable: true,
+          message: 'data.gov.in AGMARKNET returned a malformed payload without a records array.',
+        };
         void mandiIngestionService.recordIngestionFailure({
           state,
           filterUsed,
           httpStatus: attempt.status,
           status: 'ERROR',
-          errorDetail: 'Malformed JSON payload from data.gov.in (missing records array).',
+          errorDetail: malformed.message,
         });
+        const fallbackPayload = await resolveStaleFallback(malformed);
+        if (fallbackPayload) {
+          return res.json(fallbackPayload);
+        }
         return res.status(502).json({
           configured: true,
           source: 'DATA_GOV_AGMARKNET',
           sourceAttribution: AGMARKNET_SOURCE_ATTRIBUTION,
+          cached: false,
+          stale: false,
+          isLiveFetch: false,
+          fallbackUsed: false,
+          snapshotAvailable: false,
           errorCode: 'MALFORMED_RESPONSE',
-          error: 'data.gov.in AGMARKNET returned a malformed payload without a records array.',
+          error: `${malformed.message} No verified Firestore mandi snapshot is currently available for ${state}.`,
+          arrivalAnalytics: computeArrivalAnalytics([]),
           requestId: res.locals.requestId,
           records: [],
+          matchedRecords: [],
         });
       }
 
@@ -1140,25 +1238,27 @@ export async function createApp(options: CreateAppOptions = {}) {
         errorDetail: classified.message,
       });
 
-      if (cachedEntry) {
-        return res.json(
-          buildAgmarknetPayload(cachedEntry.data.records, cachedEntry.data.filterUsed, cachedEntry.fetchedAt, {
-            cached: true,
-            stale: true,
-            warning: `${classified.message} Serving last verified cached AGMARKNET snapshot.`,
-            ingestionSummary: cachedEntry.data.ingestionSummary,
-          })
-        );
+      const fallbackPayload = await resolveStaleFallback(classified);
+      if (fallbackPayload) {
+        return res.json(fallbackPayload);
       }
+
       return res.status(classified.httpStatus).json({
         configured: true,
         source: 'DATA_GOV_AGMARKNET',
         sourceAttribution: AGMARKNET_SOURCE_ATTRIBUTION,
+        cached: false,
+        stale: false,
+        isLiveFetch: false,
+        fallbackUsed: false,
+        snapshotAvailable: false,
         errorCode: classified.code,
-        error: classified.message,
+        error: `${classified.message} No verified Firestore mandi snapshot is currently available for ${state}.`,
+        arrivalAnalytics: computeArrivalAnalytics([]),
         requestId: res.locals.requestId,
         ...(isProd ? {} : { details: err instanceof Error ? err.message : String(err) }),
         records: [],
+        matchedRecords: [],
       });
     }
   });

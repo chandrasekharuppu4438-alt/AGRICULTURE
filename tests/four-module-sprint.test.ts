@@ -565,3 +565,228 @@ test('Cross-Module HTTP Integration: /api/mandi/verified, /api/mandi/ingestion-l
     await srv.close();
   }
 });
+
+// =========================================================================
+// DEF-02: AGMARKNET UPSTREAM HTTP 504 / TIMEOUT FIRESTORE SNAPSHOT FALLBACK
+// =========================================================================
+
+test('DEF-02.1: AGMARKNET HTTP 504 falls back to verified Firestore snapshot with stale notice, timestamp & preserved filters', async () => {
+  const prevKey = process.env.DATA_GOV_API_KEY;
+  process.env.DATA_GOV_API_KEY = 'test_simulated_datagov_key';
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agrimarket-def02-'));
+  const firestoreStore = new InMemoryFirestoreDocumentStore();
+
+  // Pre-seed persisted Firestore verified records from an earlier successful sync (cold memory cache)
+  const snapshotTime = new Date('2026-12-25T10:15:00.000Z');
+  const seedingSvc = new MandiIngestionService(firestoreStore);
+  await seedingSvc.ingestRawBatch({
+    state: 'Andhra Pradesh',
+    filterUsed: 'filters[state.keyword]',
+    httpStatus: 200,
+    fetchedAt: snapshotTime,
+    rawRecords: [
+      {
+        state: 'Andhra Pradesh',
+        district: 'Annamayya',
+        market: 'Madanapalli APMC',
+        commodity: 'Tomato',
+        variety: 'Local',
+        grade: 'FAQ',
+        arrival_date: '25/12/2026',
+        min_price: '1200',
+        max_price: '1400',
+        modal_price: '1300',
+      },
+      {
+        state: 'Andhra Pradesh',
+        district: 'Guntur',
+        market: 'Tenali APMC',
+        commodity: 'Maize',
+        variety: 'Hybrid',
+        grade: 'FAQ',
+        arrival_date: '25/12/2026',
+        min_price: '2400',
+        max_price: '2580',
+        modal_price: '2500',
+      },
+      {
+        state: 'Andhra Pradesh',
+        district: 'East Godavari',
+        market: 'Rajahmundry APMC',
+        commodity: 'Paddy(Dhan)(Common)',
+        variety: 'Common',
+        grade: 'FAQ',
+        arrival_date: '25/12/2026',
+        min_price: '2200',
+        max_price: '2360',
+        modal_price: '2300',
+      },
+    ],
+  });
+
+  // Simulate upstream data.gov.in returning HTTP 504 Gateway Timeout
+  const { app } = await createApp({
+    isProd: false,
+    authTokenSecret: TEST_SECRET,
+    adminPasscode: 'SprintAdmin#2026!',
+    firestoreStore,
+    dataStoreDir: tmpDir,
+    skipFrontend: true,
+    agmarknetFetcher: async () => ({ ok: false, status: 504, data: {} }),
+  });
+
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => server.once('listening', resolve));
+  const { port } = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const res = await fetch(
+      `${baseUrl}/api/agmarknet?state=Andhra%20Pradesh&district=Annamayya&commodity=Tomato`
+    );
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as {
+      cached: boolean;
+      stale: boolean;
+      isLiveFetch: boolean;
+      fallbackUsed: boolean;
+      fallbackSource: string;
+      snapshotTimestampUtc: string;
+      snapshotTimestampIst: string;
+      lastUpdatedUtc: string;
+      staleNotice: string;
+      upstreamErrorCode: string;
+      totalStateRecords: number;
+      matchedCount: number;
+      matchedRecords: Array<{ market: string; modalPrice: number; arrivalQty: number | null }>;
+      arrivalAnalytics: { arrivalsAvailable: boolean; message: string };
+    };
+
+    assert.equal(body.cached, true);
+    assert.equal(body.stale, true);
+    assert.equal(body.isLiveFetch, false);
+    assert.equal(body.fallbackUsed, true);
+    assert.equal(body.fallbackSource, 'FIRESTORE_VERIFIED_SNAPSHOT');
+    assert.equal(body.upstreamErrorCode, 'TIMEOUT');
+    assert.equal(body.snapshotTimestampUtc, '2026-12-25T10:15:00.000Z');
+    assert.equal(body.lastUpdatedUtc, '2026-12-25T10:15:00.000Z');
+    assert.match(body.snapshotTimestampIst, /IST$/);
+    assert.match(body.staleNotice, /not a fresh live fetch/i);
+
+    // State/district/crop filtering preserved
+    assert.equal(body.totalStateRecords, 3);
+    assert.equal(body.matchedCount, 1);
+    assert.equal(body.matchedRecords[0].market, 'Madanapalli APMC');
+    assert.equal(body.matchedRecords[0].modalPrice, 1300);
+    assert.equal(body.matchedRecords[0].arrivalQty, null);
+
+    // Arrival unavailability still transparently disclosed (never fabricated)
+    assert.equal(body.arrivalAnalytics.arrivalsAvailable, false);
+    assert.equal(body.arrivalAnalytics.message, ARRIVAL_UNAVAILABLE_MESSAGE);
+  } finally {
+    await new Promise<void>((resolve, reject) =>
+      server.close((e?: Error) => (e ? reject(e) : resolve()))
+    );
+    await fs.rm(tmpDir, { recursive: true, force: true });
+    if (prevKey === undefined) delete process.env.DATA_GOV_API_KEY;
+    else process.env.DATA_GOV_API_KEY = prevKey;
+  }
+});
+
+test('DEF-02.2: AGMARKNET AbortError timeout with empty Firestore returns transparent 504 unavailable response (no fabrication)', async () => {
+  const prevKey = process.env.DATA_GOV_API_KEY;
+  process.env.DATA_GOV_API_KEY = 'test_simulated_datagov_key';
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agrimarket-def02-empty-'));
+  const firestoreStore = new InMemoryFirestoreDocumentStore();
+
+  const { app } = await createApp({
+    isProd: false,
+    authTokenSecret: TEST_SECRET,
+    adminPasscode: 'SprintAdmin#2026!',
+    firestoreStore,
+    dataStoreDir: tmpDir,
+    skipFrontend: true,
+    agmarknetFetcher: async () => {
+      const err = new Error('Simulated fetch abort timeout');
+      err.name = 'AbortError';
+      throw err;
+    },
+  });
+
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => server.once('listening', resolve));
+  const { port } = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const res = await fetch(`${baseUrl}/api/agmarknet?state=Andhra%20Pradesh&commodity=Onion`);
+    assert.equal(res.status, 504);
+    const body = (await res.json()) as {
+      cached: boolean;
+      stale: boolean;
+      isLiveFetch: boolean;
+      fallbackUsed: boolean;
+      snapshotAvailable: boolean;
+      errorCode: string;
+      error: string;
+      records: unknown[];
+      matchedRecords: unknown[];
+      arrivalAnalytics: { arrivalsAvailable: boolean; message: string };
+    };
+
+    assert.equal(body.cached, false);
+    assert.equal(body.stale, false);
+    assert.equal(body.isLiveFetch, false);
+    assert.equal(body.fallbackUsed, false);
+    assert.equal(body.snapshotAvailable, false);
+    assert.equal(body.errorCode, 'TIMEOUT');
+    assert.match(body.error, /No verified Firestore mandi snapshot/i);
+    assert.deepEqual(body.records, []);
+    assert.deepEqual(body.matchedRecords, []);
+    assert.equal(body.arrivalAnalytics.arrivalsAvailable, false);
+    assert.equal(body.arrivalAnalytics.message, ARRIVAL_UNAVAILABLE_MESSAGE);
+  } finally {
+    await new Promise<void>((resolve, reject) =>
+      server.close((e?: Error) => (e ? reject(e) : resolve()))
+    );
+    await fs.rm(tmpDir, { recursive: true, force: true });
+    if (prevKey === undefined) delete process.env.DATA_GOV_API_KEY;
+    else process.env.DATA_GOV_API_KEY = prevKey;
+  }
+});
+
+test('DEF-02.3: AGMARKNET fallback also reads mandi_prices_verified alias collection when primary collection is empty', async () => {
+  const store = new InMemoryFirestoreDocumentStore();
+  await store.setDoc(MANDI_COLLECTIONS.legacyVerifiedAlias, 'agm_legacy_test_1', {
+    sourceRecordId: 'agm_legacy_test_1',
+    state: 'Andhra Pradesh',
+    district: 'Kurnool',
+    canonicalDistrict: 'Kurnool',
+    market: 'Kurnool APMC',
+    commodity: 'Onion',
+    canonicalCommodity: 'Onion',
+    variety: 'Red',
+    grade: 'FAQ',
+    arrivalDate: '2026-12-24',
+    date: '2026-12-24',
+    minPrice: 1800,
+    maxPrice: 2200,
+    modalPrice: 2050,
+    arrivalQty: null,
+    arrivalUnit: null,
+    unit: 'Rs/Quintal',
+    source: 'DATA_GOV_AGMARKNET',
+    priceSource: 'DATA_GOV_AGMARKNET',
+    lastUpdatedUtc: '2026-12-24T09:00:00.000Z',
+    lastUpdatedIst: '2026-12-24 14:30:00 IST',
+  });
+
+  const svc = new MandiIngestionService(store);
+  const snap = await svc.getLatestVerifiedSnapshot('Andhra Pradesh');
+  assert.ok(snap);
+  assert.equal(snap.sourceCollection, 'mandi_prices_verified');
+  assert.equal(snap.records.length, 1);
+  assert.equal(snap.snapshotTimestampUtc, '2026-12-24T09:00:00.000Z');
+  assert.equal(snap.latestRecordDate, '2026-12-24');
+});
+
