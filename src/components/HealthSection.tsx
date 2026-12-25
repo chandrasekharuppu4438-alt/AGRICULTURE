@@ -18,6 +18,7 @@ import { SoilReportDoc } from '../lib/firestoreRepo';
 import {
   IotReading,
   LeafScreeningResult,
+  ServerLeafDiagnosis,
   SoilOcrExtracted,
   requestLeafScreening,
   requestSoilCardOcr,
@@ -26,16 +27,29 @@ import {
 import { IotSensorPanel } from './IotSensorPanel';
 import { StorageAndTechPanel } from './StorageAndTechPanel';
 
+export interface SoilReportSaveInput extends Omit<SoilReportDoc, 'id' | 'ownerId'> {
+  organicCarbonPct?: number;
+  zincPpm?: number;
+  ironPpm?: number;
+  sulphurPpm?: number;
+  lastFertilizerNote?: string;
+  irrigationPattern?: string;
+}
+
 interface HealthSectionProps {
   lang: Lang;
   stateName: StateName;
   district: DistrictInfo;
   commodity: CommodityInfo;
   soilReports: SoilReportDoc[];
+  leafDiagnoses?: ServerLeafDiagnosis[];
   isSignedIn: boolean;
   onSignIn: () => void;
-  onSaveSoilReport: (report: Omit<SoilReportDoc, 'id' | 'ownerId'>) => Promise<void>;
+  onSaveSoilReport: (report: SoilReportSaveInput) => Promise<void>;
   onDeleteSoilReport: (id: string) => Promise<void>;
+  onSaveLeafDiagnosis?: (
+    diag: Omit<ServerLeafDiagnosis, 'id' | 'ownerUserId' | 'createdAt'>
+  ) => Promise<void>;
 }
 
 function evaluateRange(val: number, min: number, max: number): { status: 'Low' | 'Optimal' | 'High'; cls: string } {
@@ -50,10 +64,12 @@ export const HealthSection: React.FC<HealthSectionProps> = ({
   district,
   commodity,
   soilReports,
+  leafDiagnoses = [],
   isSignedIn,
   onSignIn,
   onSaveSoilReport,
   onDeleteSoilReport,
+  onSaveLeafDiagnosis,
 }) => {
   const [heroFallback, setHeroFallback] = useState(false);
 
@@ -313,6 +329,22 @@ export const HealthSection: React.FC<HealthSectionProps> = ({
         iotReading: latestIotReading ? { ...latestIotReading } : null,
       });
       setScreeningResult(result);
+      if (onSaveLeafDiagnosis) {
+        onSaveLeafDiagnosis({
+          cropName: commodity.name,
+          district: district.name,
+          category: result.category,
+          primaryLabel: result.primaryLabel,
+          confidencePct: result.confidencePct,
+          uncertainGateTriggered: result.uncertainGateTriggered,
+          visualObservations: result.visualObservations,
+          soilLinkageCauses: result.soilLinkageCauses,
+          ipmSteps: result.ipmSteps,
+          officerAdvice: result.officerAdvice,
+        }).catch(() => {
+          // Non-blocking: screening result remains displayed even if user is not signed in to backend session
+        });
+      }
     } catch (err) {
       setScreeningError(err instanceof Error ? err.message : 'Leaf screening failed.');
     } finally {
@@ -345,6 +377,12 @@ export const HealthSection: React.FC<HealthSectionProps> = ({
         ph,
         ec,
         moisture,
+        organicCarbonPct,
+        zincPpm,
+        ironPpm,
+        sulphurPpm,
+        lastFertilizerNote: lastFertilizerDays,
+        irrigationPattern: irrigationFreq,
         summaryNote,
       });
     } finally {
@@ -522,6 +560,35 @@ export const HealthSection: React.FC<HealthSectionProps> = ({
           <p className="text-[11px] text-stone-500 border-t border-stone-100 pt-3">
             Advisory Notice: Leaf &amp; soil screening narrows probable causes with confidence scores and is NOT a formal pathology lab diagnosis. Confirm before purchasing pesticides at your Rythu Bharosa Kendra (RBK) or KVK.
           </p>
+
+          {leafDiagnoses.length > 0 && (
+            <div className="pt-3 border-t border-stone-100 space-y-2">
+              <div className="text-xs font-semibold text-stone-700">
+                Saved Leaf Screening History ({leafDiagnoses.length})
+              </div>
+              <div className="divide-y divide-stone-100">
+                {leafDiagnoses.slice(0, 5).map((diag) => (
+                  <div key={diag.id} className="py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="min-w-0">
+                      <span className="font-semibold text-stone-900">{diag.primaryLabel}</span>{' '}
+                      <span className="text-stone-500">
+                        · {diag.cropName} · {diag.district} · {new Date(diag.createdAt).toLocaleDateString()}
+                      </span>
+                    </div>
+                    <span
+                      className={`px-2 py-0.5 rounded font-mono text-[11px] font-semibold ${
+                        diag.uncertainGateTriggered
+                          ? 'bg-amber-100 text-amber-900'
+                          : 'bg-emerald-100 text-[#0F5132]'
+                      }`}
+                    >
+                      {diag.confidencePct}% · {diag.category}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Harvest & Cold Storage Guide */}

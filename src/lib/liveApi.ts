@@ -49,10 +49,23 @@ export interface ArchiveWeatherResponse {
 export interface AgmarknetSyncResponse {
   configured: boolean;
   source: 'DATA_GOV_AGMARKNET';
+  sourceAttribution?: string;
   filterUsed?: string;
+  cached?: boolean;
+  stale?: boolean;
+  warning?: string;
+  freshnessMinutes?: number;
+  latestRecordDate?: string | null;
   totalStateRecords?: number;
   matchedCount?: number;
   matchedRecords?: AgmarknetOverlayRow[];
+  targetCropCoverage?: {
+    tomato: number;
+    onion: number;
+    dryChilli: number;
+    paddy: number;
+    maize: number;
+  };
   stateSampleRecords?: (AgmarknetOverlayRow & { variety?: string })[];
   syncedAt?: string;
   error?: string;
@@ -279,15 +292,50 @@ export async function requestSoilCardOcr(payload: {
   return data;
 }
 
+export interface IotDeviceSummary {
+  deviceId: string;
+  ownerUserId: string;
+  ownerName?: string;
+  ownerRole?: ApiUserRole;
+  label: string;
+  district: string;
+  revoked: boolean;
+  revokedAt: string | null;
+  createdAt: string;
+}
+
 export async function registerIotDevice(label: string, district: string): Promise<IotDeviceCredentials> {
   const res = await fetch('/api/iot/devices', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: authHeaders(),
     body: JSON.stringify({ label, district }),
   });
   const data = await res.json();
-  if (!res.ok) throw new Error(data.error || 'Failed to register ESP32 device');
+  if (!res.ok) {
+    throw new Error(data.message || data.error || 'Failed to register ESP32 device');
+  }
   return data;
+}
+
+export async function fetchIotDevices(): Promise<IotDeviceSummary[]> {
+  const res = await fetch('/api/iot/devices', { headers: authHeaders() });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data.message || data.error || 'Failed to load IoT devices');
+  }
+  return Array.isArray(data.devices) ? data.devices : [];
+}
+
+export async function revokeIotDevice(deviceId: string): Promise<IotDeviceSummary> {
+  const res = await fetch(`/api/iot/devices/${encodeURIComponent(deviceId)}/revoke`, {
+    method: 'PATCH',
+    headers: authHeaders(),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data.message || data.error || 'Failed to revoke ESP32 device');
+  }
+  return data.device;
 }
 
 export async function postIotReading(
@@ -305,13 +353,16 @@ export async function postIotReading(
     body: JSON.stringify(values),
   });
   const data = await res.json();
-  return { status: res.status, reading: data.reading, error: data.error };
+  return { status: res.status, reading: data.reading, error: data.error || data.message };
 }
 
 export async function fetchIotReadings(deviceId?: string): Promise<IotReading[]> {
   const q = deviceId ? `?deviceId=${encodeURIComponent(deviceId)}` : '';
-  const res = await fetch(`/api/iot/readings${q}`);
+  const res = await fetch(`/api/iot/readings${q}`, { headers: authHeaders() });
   const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data.message || data.error || 'Failed to load IoT sensor readings');
+  }
   return Array.isArray(data.readings) ? data.readings : [];
 }
 
@@ -523,26 +574,57 @@ export interface MarketplaceStateResponse {
 export interface LiveServerSecurityEvent {
   id: string;
   at: string;
-  category: 'AUTH' | 'RBAC' | 'MARKETPLACE' | 'IOT' | 'UPLOAD';
+  category: 'AUTH' | 'RBAC' | 'MARKETPLACE' | 'IOT' | 'UPLOAD' | 'RATE_LIMIT';
   action: string;
   httpStatus: number;
   detail: string;
 }
 
 let inMemoryAuthToken: string | null = null;
+let inMemoryRoleUser: ApiAuthUser | null = null;
+const roleSessionListeners = new Set<(user: ApiAuthUser | null) => void>();
+
+function notifyRoleSession(): void {
+  for (const listener of roleSessionListeners) {
+    listener(inMemoryRoleUser);
+  }
+}
+
 export function setInMemoryAuthToken(token: string | null): void {
   inMemoryAuthToken = token;
+  if (!token && inMemoryRoleUser !== null) {
+    inMemoryRoleUser = null;
+    notifyRoleSession();
+  }
 }
 export function getInMemoryAuthToken(): string | null {
   return inMemoryAuthToken;
 }
+export function getRoleSessionUser(): ApiAuthUser | null {
+  return inMemoryRoleUser;
+}
+export function setRoleSession(user: ApiAuthUser | null, token: string | null): void {
+  inMemoryAuthToken = token;
+  inMemoryRoleUser = user;
+  notifyRoleSession();
+}
+export function subscribeRoleSession(listener: (user: ApiAuthUser | null) => void): () => void {
+  roleSessionListeners.add(listener);
+  return () => {
+    roleSessionListeners.delete(listener);
+  };
+}
 
-function authHeaders(extra: Record<string, string> = {}): Record<string, string> {
+export function getAuthHeaders(extra: Record<string, string> = {}): Record<string, string> {
   return {
     'Content-Type': 'application/json',
     ...(inMemoryAuthToken ? { Authorization: `Bearer ${inMemoryAuthToken}` } : {}),
     ...extra,
   };
+}
+
+function authHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  return getAuthHeaders(extra);
 }
 
 export async function apiRegisterRoleUser(payload: {
@@ -559,7 +641,7 @@ export async function apiRegisterRoleUser(payload: {
   });
   const data = await res.json();
   if (!res.ok) throw new Error(data.message || 'Registration failed');
-  setInMemoryAuthToken(data.token);
+  setRoleSession(data.user, data.token);
   return data;
 }
 
@@ -574,7 +656,7 @@ export async function apiLoginRoleUser(payload: {
   });
   const data = await res.json();
   if (!res.ok) throw new Error(data.message || 'Login failed');
-  setInMemoryAuthToken(data.token);
+  setRoleSession(data.user, data.token);
   return data;
 }
 
@@ -594,7 +676,7 @@ export async function apiClaimAdmin(payload: {
   });
   const data = await res.json();
   if (!res.ok) throw new Error(data.message || 'Admin claim failed');
-  setInMemoryAuthToken(data.token);
+  setRoleSession(data.user, data.token);
   return data;
 }
 
@@ -606,7 +688,7 @@ export async function apiLoginAdmin(passcode: string): Promise<{ user: ApiAuthUs
   });
   const data = await res.json();
   if (!res.ok) throw new Error(data.message || 'Admin login failed');
-  setInMemoryAuthToken(data.token);
+  setRoleSession(data.user, data.token);
   return data;
 }
 
@@ -614,7 +696,23 @@ export async function apiLogoutRoleUser(): Promise<void> {
   if (inMemoryAuthToken) {
     await fetch('/api/auth/logout', { method: 'POST', headers: authHeaders() }).catch(() => {});
   }
-  setInMemoryAuthToken(null);
+  setRoleSession(null, null);
+}
+
+export async function apiRefreshRoleSession(): Promise<{ user: ApiAuthUser; token: string }> {
+  const res = await fetch('/api/auth/refresh', {
+    method: 'POST',
+    headers: authHeaders(),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    if (res.status === 401) {
+      setRoleSession(null, null);
+    }
+    throw new Error(data.message || 'Session refresh failed');
+  }
+  setRoleSession(data.user, data.token);
+  return data;
 }
 
 export async function fetchMarketplaceState(): Promise<MarketplaceStateResponse> {
@@ -700,9 +798,215 @@ export async function apiUpdateMarketplaceOffer(
 }
 
 export async function fetchLiveServerSecurityEvents(): Promise<LiveServerSecurityEvent[]> {
-  const res = await fetch('/api/security/events');
+  const res = await fetch('/api/security/events', { headers: authHeaders() });
   const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data.message || data.error || 'Admin session required to view security events');
+  }
   return Array.isArray(data.events) ? data.events : [];
+}
+
+// =========================================================================
+// Phase 2/3 Persistent Farmer Domain API Clients (Backend Cloud Firestore)
+// =========================================================================
+export interface ServerFarmerListing {
+  id: string;
+  ownerUserId: string;
+  farmerName: string;
+  commodityId: string;
+  variety: string;
+  district: string;
+  mandi: string;
+  quantityQuintals: number;
+  expectedPriceRsQ: number;
+  status: 'open' | 'reserved' | 'sold' | 'closed';
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ServerSoilReport {
+  id: string;
+  ownerUserId: string;
+  district: string;
+  commodityId: string;
+  nitrogen: number;
+  phosphorus: number;
+  potassium: number;
+  ph: number;
+  ec: number;
+  moisture: number;
+  organicCarbonPct?: number;
+  zincPpm?: number;
+  ironPpm?: number;
+  sulphurPpm?: number;
+  testDate: string;
+  retestRecommended: boolean;
+  lastFertilizerNote?: string;
+  irrigationPattern?: string;
+  summaryNote: string;
+  createdAt: string;
+}
+
+export interface ServerLeafDiagnosis {
+  id: string;
+  ownerUserId: string;
+  cropName: string;
+  district: string;
+  category: string;
+  primaryLabel: string;
+  confidencePct: number;
+  uncertainGateTriggered: boolean;
+  visualObservations: string;
+  soilLinkageCauses: string[];
+  ipmSteps: string[];
+  officerAdvice: string;
+  createdAt: string;
+}
+
+export interface ServerInsuranceDraft {
+  id: string;
+  ownerUserId: string;
+  farmerName: string;
+  state: string;
+  district: string;
+  cropName: string;
+  season: 'Kharif' | 'Rabi' | 'Commercial/Horticultural';
+  areaHectares: number;
+  sumInsuredRs: number;
+  farmerPremiumRs: number;
+  status: 'prepared_not_submitted';
+  portalUrl: string;
+  createdAt: string;
+}
+
+export async function fetchFarmerListings(mineOnly = true): Promise<ServerFarmerListing[]> {
+  const q = mineOnly ? '?mine=true' : '';
+  const res = await fetch(`/api/listings${q}`, { headers: authHeaders() });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.message || 'Failed to load produce listings');
+  return Array.isArray(data.listings) ? data.listings : [];
+}
+
+export async function apiCreateFarmerListing(payload: {
+  commodityId: string;
+  variety: string;
+  district: string;
+  mandi: string;
+  quantityQuintals: number;
+  expectedPriceRsQ: number;
+}): Promise<ServerFarmerListing> {
+  const res = await fetch('/api/listings', {
+    method: 'POST',
+    headers: authHeaders(),
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.message || 'Failed to create produce listing');
+  return data.listing;
+}
+
+export async function apiUpdateFarmerListing(
+  id: string,
+  patch: { quantityQuintals?: number; expectedPriceRsQ?: number; status?: 'open' | 'reserved' | 'sold' | 'closed' }
+): Promise<ServerFarmerListing> {
+  const res = await fetch(`/api/listings/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: authHeaders(),
+    body: JSON.stringify(patch),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.message || 'Failed to update produce listing');
+  return data.listing;
+}
+
+export async function fetchSoilReports(): Promise<ServerSoilReport[]> {
+  const res = await fetch('/api/health/soil', { headers: authHeaders() });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.message || 'Failed to load soil reports');
+  return Array.isArray(data.reports) ? data.reports : [];
+}
+
+export async function apiCreateSoilReport(payload: {
+  district: string;
+  commodityId: string;
+  nitrogen: number;
+  phosphorus: number;
+  potassium: number;
+  ph: number;
+  ec: number;
+  moisture: number;
+  organicCarbonPct?: number;
+  zincPpm?: number;
+  ironPpm?: number;
+  sulphurPpm?: number;
+  testDate: string;
+  lastFertilizerNote?: string;
+  irrigationPattern?: string;
+  summaryNote?: string;
+}): Promise<ServerSoilReport> {
+  const res = await fetch('/api/health/soil', {
+    method: 'POST',
+    headers: authHeaders(),
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.message || 'Failed to save soil report');
+  return data.report;
+}
+
+export async function fetchLeafDiagnoses(): Promise<ServerLeafDiagnosis[]> {
+  const res = await fetch('/api/health/diagnoses', { headers: authHeaders() });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.message || 'Failed to load leaf diagnoses');
+  return Array.isArray(data.diagnoses) ? data.diagnoses : [];
+}
+
+export async function apiCreateLeafDiagnosis(payload: {
+  cropName: string;
+  district: string;
+  category: string;
+  primaryLabel: string;
+  confidencePct: number;
+  uncertainGateTriggered: boolean;
+  visualObservations: string;
+  soilLinkageCauses: string[];
+  ipmSteps: string[];
+  officerAdvice: string;
+}): Promise<ServerLeafDiagnosis> {
+  const res = await fetch('/api/health/diagnoses', {
+    method: 'POST',
+    headers: authHeaders(),
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.message || 'Failed to save leaf diagnosis');
+  return data.diagnosis;
+}
+
+export async function fetchInsuranceDrafts(): Promise<ServerInsuranceDraft[]> {
+  const res = await fetch('/api/insurance/drafts', { headers: authHeaders() });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.message || 'Failed to load PMFBY insurance drafts');
+  return Array.isArray(data.drafts) ? data.drafts : [];
+}
+
+export async function apiCreateInsuranceDraft(payload: {
+  farmerName: string;
+  state: string;
+  district: string;
+  cropName: string;
+  season: 'Kharif' | 'Rabi' | 'Commercial/Horticultural';
+  areaHectares: number;
+  sumInsuredPerHa?: number;
+}): Promise<{ draft: ServerInsuranceDraft; notice: string }> {
+  const res = await fetch('/api/insurance/drafts', {
+    method: 'POST',
+    headers: authHeaders(),
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.message || 'Failed to save PMFBY draft');
+  return data;
 }
 
 // =========================================================================

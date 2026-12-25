@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 import { User, onAuthStateChanged, signInWithPopup, signOut } from 'firebase/auth';
 import { AnimatePresence, MotionConfig } from 'motion/react';
 import {
@@ -58,26 +58,59 @@ import {
 } from './lib/firestoreRepo';
 import {
   AgmarknetSyncResponse,
+  ApiAuthUser,
   ArchiveWeatherResponse,
   LiveWeatherResponse,
+  ServerFarmerListing,
+  ServerInsuranceDraft,
+  ServerLeafDiagnosis,
+  ServerSoilReport,
+  apiCreateFarmerListing,
+  apiCreateInsuranceDraft,
+  apiCreateLeafDiagnosis,
+  apiCreateSoilReport,
+  apiUpdateFarmerListing,
   fetchAgmarknetSync,
   fetchArchiveWeather,
+  fetchFarmerListings,
+  fetchInsuranceDrafts,
+  fetchLeafDiagnoses,
   fetchLiveWeather,
+  fetchSoilReports,
+  getRoleSessionUser,
+  subscribeRoleSession,
 } from './lib/liveApi';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { OverviewSection } from './components/OverviewSection';
-import { MarketSection, MarketSubMode } from './components/MarketSection';
-import { AiLabSection, AiLabSubMode } from './components/AiLabSection';
-import { HealthSection } from './components/HealthSection';
-import { SellSection } from './components/SellSection';
-import { WorkspaceRole } from './components/BuyerMarketplacePanel';
-import { BiStudioSection } from './components/BiStudioSection';
-import { SecurityLabSection } from './components/SecurityLabSection';
-import { ProcurementSection } from './components/ProcurementSection';
+import type { MarketSubMode } from './components/MarketSection';
+import type { AiLabSubMode } from './components/AiLabSection';
+import type { WorkspaceRole } from './components/BuyerMarketplacePanel';
 import { SecurityLockdownOverlay } from './components/SecurityLockdownOverlay';
 import { QuickCommandModal, QuickCommandTarget } from './components/QuickCommandModal';
 import { GlobalAiChatbot } from './components/GlobalAiChatbot';
-import { BiExecutiveSummary } from './lib/biAnalytics';
+import type { BiExecutiveSummary } from './lib/biAnalytics';
+
+const MarketSection = lazy(() =>
+  import('./components/MarketSection').then((m) => ({ default: m.MarketSection }))
+);
+const AiLabSection = lazy(() =>
+  import('./components/AiLabSection').then((m) => ({ default: m.AiLabSection }))
+);
+const HealthSection = lazy(() =>
+  import('./components/HealthSection').then((m) => ({ default: m.HealthSection }))
+);
+const SellSection = lazy(() =>
+  import('./components/SellSection').then((m) => ({ default: m.SellSection }))
+);
+const BiStudioSection = lazy(() =>
+  import('./components/BiStudioSection').then((m) => ({ default: m.BiStudioSection }))
+);
+const SecurityLabSection = lazy(() =>
+  import('./components/SecurityLabSection').then((m) => ({ default: m.SecurityLabSection }))
+);
+const ProcurementSection = lazy(() =>
+  import('./components/ProcurementSection').then((m) => ({ default: m.ProcurementSection }))
+);
 import {
   BootAuditReport,
   ThreatIncident,
@@ -131,6 +164,13 @@ function AgriMarketApp() {
   const [soilReports, setSoilReports] = useState<SoilReportDoc[]>([]);
   const [insuranceDrafts, setInsuranceDrafts] = useState<InsuranceDraftDoc[]>([]);
   const [alerts, setAlerts] = useState<PriceAlertDoc[]>([]);
+
+  // Backend Cloud Firestore Role Session State (Farmer / Buyer / Admin API persistence)
+  const [roleSessionUser, setRoleSessionUser] = useState<ApiAuthUser | null>(() => getRoleSessionUser());
+  const [serverListings, setServerListings] = useState<ServerFarmerListing[]>([]);
+  const [serverSoilReports, setServerSoilReports] = useState<ServerSoilReport[]>([]);
+  const [serverLeafDiagnoses, setServerLeafDiagnoses] = useState<ServerLeafDiagnosis[]>([]);
+  const [serverInsuranceDrafts, setServerInsuranceDrafts] = useState<ServerInsuranceDraft[]>([]);
 
   // Live APIs State (Open-Meteo + AGMARKNET)
   const [archiveWeather, setArchiveWeather] = useState<ArchiveWeatherResponse | null>(null);
@@ -208,6 +248,111 @@ function AgriMarketApp() {
       for (const u of unsubs) u();
     };
   }, [authReady, uid]);
+
+  // Subscribe to backend role session & hydrate persistent farmer records from Cloud Firestore API
+  useEffect(() => {
+    return subscribeRoleSession((nextUser) => {
+      setRoleSessionUser(nextUser);
+    });
+  }, []);
+
+  const canUseBackendFarmerPersistence =
+    roleSessionUser !== null && (roleSessionUser.role === 'farmer' || roleSessionUser.role === 'admin');
+
+  useEffect(() => {
+    if (!canUseBackendFarmerPersistence) {
+      setServerListings([]);
+      setServerSoilReports([]);
+      setServerLeafDiagnoses([]);
+      setServerInsuranceDrafts([]);
+      return;
+    }
+    let cancelled = false;
+    Promise.all([
+      fetchFarmerListings(true).catch(() => [] as ServerFarmerListing[]),
+      fetchSoilReports().catch(() => [] as ServerSoilReport[]),
+      fetchLeafDiagnoses().catch(() => [] as ServerLeafDiagnosis[]),
+      fetchInsuranceDrafts().catch(() => [] as ServerInsuranceDraft[]),
+    ]).then(([lRes, sRes, dRes, iRes]) => {
+      if (cancelled) return;
+      setServerListings(lRes);
+      setServerSoilReports(sRes);
+      setServerLeafDiagnoses(dRes);
+      setServerInsuranceDrafts(iRes);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [canUseBackendFarmerPersistence, roleSessionUser?.id]);
+
+  // Unified views merging client Firebase Firestore + backend Cloud Firestore API records
+  const mergedListings = useMemo<ProduceListingDoc[]>(() => {
+    const mappedServer: ProduceListingDoc[] = serverListings.map((item) => ({
+      id: `srv_${item.id}`,
+      ownerId: item.ownerUserId,
+      state: stateName,
+      district: item.district,
+      mandi: item.mandi,
+      commodityId: item.commodityId,
+      quantityQuintals: item.quantityQuintals,
+      askingPriceRsQ: item.expectedPriceRsQ,
+      grade:
+        item.variety === 'FAQ' ||
+        item.variety === 'Grade A' ||
+        item.variety === 'Superfine' ||
+        item.variety === 'Organic'
+          ? item.variety
+          : 'Grade A',
+      contactPhone: '',
+      notes: '',
+      status: item.status === 'sold' ? 'sold' : item.status === 'closed' ? 'closed' : 'active',
+    }));
+    return [...mappedServer, ...listings];
+  }, [serverListings, listings, stateName]);
+
+  const mergedSoilReports = useMemo<SoilReportDoc[]>(() => {
+    const mappedServer: SoilReportDoc[] = serverSoilReports.map((item) => ({
+      id: `srv_${item.id}`,
+      ownerId: item.ownerUserId,
+      district: item.district,
+      commodityId: item.commodityId,
+      testDate: item.testDate,
+      nitrogen: item.nitrogen,
+      phosphorus: item.phosphorus,
+      potassium: item.potassium,
+      ph: item.ph,
+      ec: item.ec,
+      moisture: item.moisture,
+      summaryNote:
+        item.summaryNote ||
+        (item.retestRecommended
+          ? 'Backend Cloud Firestore record · Retest Recommended (>2 yrs)'
+          : 'Backend Cloud Firestore record'),
+    }));
+    return [...mappedServer, ...soilReports];
+  }, [serverSoilReports, soilReports]);
+
+  const mergedInsuranceDrafts = useMemo<InsuranceDraftDoc[]>(() => {
+    const mappedServer: InsuranceDraftDoc[] = serverInsuranceDrafts.map((item) => ({
+      id: `srv_${item.id}`,
+      ownerId: item.ownerUserId,
+      farmerName: item.farmerName,
+      state: item.state === 'Telangana' ? 'Telangana' : 'Andhra Pradesh',
+      district: item.district,
+      commodityId: item.cropName,
+      season:
+        item.season === 'Rabi'
+          ? 'Rabi'
+          : item.season === 'Kharif'
+            ? 'Kharif'
+            : 'Horticultural',
+      areaAcres: Math.round((item.areaHectares / 0.404686) * 100) / 100,
+      sumInsuredRs: item.sumInsuredRs,
+      farmerPremiumRs: item.farmerPremiumRs,
+      status: 'prepared',
+    }));
+    return [...mappedServer, ...insuranceDrafts];
+  }, [serverInsuranceDrafts, insuranceDrafts]);
 
   // Fetch Real Open-Meteo Archive & Live Weather whenever district changes
   useEffect(() => {
@@ -804,7 +949,14 @@ function AgriMarketApp() {
                 </div>
               )}
 
-              <AnimatePresence mode="wait">
+              <Suspense
+                fallback={
+                  <div className="bg-white border border-stone-200 rounded-xl p-8 text-center text-xs text-stone-500">
+                    Loading workspace module…
+                  </div>
+                }
+              >
+                <AnimatePresence mode="wait">
                 {activeTab === 'overview' && (
                   <OverviewSection
                     key="overview"
@@ -955,16 +1107,56 @@ function AgriMarketApp() {
                     stateName={stateName}
                     district={activeDistrict}
                     commodity={activeCommodity}
-                    soilReports={soilReports}
-                    isSignedIn={Boolean(user)}
+                    soilReports={mergedSoilReports}
+                    leafDiagnoses={serverLeafDiagnoses}
+                    isSignedIn={Boolean(user) || canUseBackendFarmerPersistence}
                     onSignIn={handleSignIn}
                     onSaveSoilReport={async (report) => {
-                      if (!uid) return;
-                      await addSoilReport(uid, report);
+                      if (canUseBackendFarmerPersistence) {
+                        const created = await apiCreateSoilReport({
+                          district: report.district,
+                          commodityId: report.commodityId,
+                          nitrogen: report.nitrogen,
+                          phosphorus: report.phosphorus,
+                          potassium: report.potassium,
+                          ph: report.ph,
+                          ec: report.ec,
+                          moisture: report.moisture,
+                          organicCarbonPct: report.organicCarbonPct,
+                          zincPpm: report.zincPpm,
+                          ironPpm: report.ironPpm,
+                          sulphurPpm: report.sulphurPpm,
+                          testDate: report.testDate,
+                          lastFertilizerNote: report.lastFertilizerNote,
+                          irrigationPattern: report.irrigationPattern,
+                          summaryNote: report.summaryNote,
+                        });
+                        setServerSoilReports((prev) => [created, ...prev]);
+                      }
+                      if (uid) {
+                        await addSoilReport(uid, {
+                          district: report.district,
+                          commodityId: report.commodityId,
+                          testDate: report.testDate,
+                          nitrogen: report.nitrogen,
+                          phosphorus: report.phosphorus,
+                          potassium: report.potassium,
+                          ph: report.ph,
+                          ec: report.ec,
+                          moisture: report.moisture,
+                          summaryNote: report.summaryNote,
+                        });
+                      }
                     }}
                     onDeleteSoilReport={async (id) => {
+                      if (id.startsWith('srv_')) return;
                       if (!uid) return;
                       await deleteUserDoc(uid, 'soilReports', id);
+                    }}
+                    onSaveLeafDiagnosis={async (diag) => {
+                      if (!canUseBackendFarmerPersistence) return;
+                      const created = await apiCreateLeafDiagnosis(diag);
+                      setServerLeafDiagnoses((prev) => [created, ...prev]);
                     }}
                   />
                 )}
@@ -981,27 +1173,77 @@ function AgriMarketApp() {
                     commodity={activeCommodity}
                     latestPrice={latestPrice}
                     fiveYear={fiveYear}
-                    listings={listings}
-                    insuranceDrafts={insuranceDrafts}
-                    isSignedIn={Boolean(user)}
+                    listings={mergedListings}
+                    insuranceDrafts={mergedInsuranceDrafts}
+                    isSignedIn={Boolean(user) || canUseBackendFarmerPersistence}
                     onSignIn={handleSignIn}
                     onCreateListing={async (input) => {
-                      if (!uid) return;
-                      await addProduceListing(uid, input);
+                      if (canUseBackendFarmerPersistence) {
+                        const created = await apiCreateFarmerListing({
+                          commodityId: input.commodityId,
+                          variety: input.grade,
+                          district: input.district,
+                          mandi: input.mandi,
+                          quantityQuintals: input.quantityQuintals,
+                          expectedPriceRsQ: input.askingPriceRsQ,
+                        });
+                        setServerListings((prev) => [created, ...prev]);
+                      }
+                      if (uid) {
+                        await addProduceListing(uid, input);
+                      }
                     }}
                     onCloseListing={async (id, status) => {
+                      if (id.startsWith('srv_') && canUseBackendFarmerPersistence) {
+                        const rawId = id.slice(4);
+                        const updated = await apiUpdateFarmerListing(rawId, { status });
+                        setServerListings((prev) =>
+                          prev.map((item) => (item.id === rawId ? updated : item))
+                        );
+                        return;
+                      }
                       if (!uid) return;
                       await closeProduceListing(uid, id, status);
                     }}
                     onDeleteListing={async (id) => {
+                      if (id.startsWith('srv_') && canUseBackendFarmerPersistence) {
+                        const rawId = id.slice(4);
+                        const updated = await apiUpdateFarmerListing(rawId, { status: 'closed' });
+                        setServerListings((prev) =>
+                          prev.map((item) => (item.id === rawId ? updated : item))
+                        );
+                        return;
+                      }
                       if (!uid) return;
                       await deleteUserDoc(uid, 'listings', id);
                     }}
                     onCreateInsuranceDraft={async (input) => {
-                      if (!uid) return;
-                      await addInsuranceDraft(uid, input);
+                      if (canUseBackendFarmerPersistence) {
+                        const areaHectares = Math.max(0.05, Number((input.areaAcres * 0.404686).toFixed(3)));
+                        const sumInsuredPerHa = Math.round(input.sumInsuredRs / areaHectares);
+                        const season =
+                          input.season === 'Rabi'
+                            ? 'Rabi'
+                            : input.season === 'Kharif'
+                              ? 'Kharif'
+                              : 'Commercial/Horticultural';
+                        const res = await apiCreateInsuranceDraft({
+                          farmerName: input.farmerName || roleSessionUser?.name || 'Farmer',
+                          state: input.state,
+                          district: input.district,
+                          cropName: input.commodityId,
+                          season,
+                          areaHectares,
+                          sumInsuredPerHa,
+                        });
+                        setServerInsuranceDrafts((prev) => [res.draft, ...prev]);
+                      }
+                      if (uid) {
+                        await addInsuranceDraft(uid, input);
+                      }
                     }}
                     onDeleteInsuranceDraft={async (id) => {
+                      if (id.startsWith('srv_')) return;
                       if (!uid) return;
                       await deleteUserDoc(uid, 'insuranceDrafts', id);
                     }}
@@ -1038,7 +1280,8 @@ function AgriMarketApp() {
                     incidentHistory={incidentHistory}
                   />
                 )}
-              </AnimatePresence>
+                </AnimatePresence>
+              </Suspense>
 
               {/* Quiet Honest Disclaimer Footer */}
               <footer className="pt-4 border-t border-stone-200 text-[11px] text-stone-500 flex flex-col sm:flex-row sm:items-center justify-between gap-2">

@@ -128,6 +128,8 @@ export interface BenchmarkRow {
   mae: number;
   rmse: number;
   smape: number;
+  mape?: number;
+  rSquared?: number;
 }
 
 export interface ShortTermForecastResult {
@@ -136,9 +138,27 @@ export interface ShortTermForecastResult {
   endForecastPrice: number;
   pctChange: number;
   benchmarks: BenchmarkRow[];
+  selectedModel?: string;
+  weatherAware?: boolean;
   alpha: number;
   beta: number;
   phi: number;
+}
+
+export interface MultiHorizonModelEval {
+  horizonDays: 7 | 15 | 30;
+  originsEvaluated: number;
+  totalPoints: number;
+  selectedModel: string;
+  coverage80Pct: number;
+  models: {
+    model: string;
+    mae: number;
+    rmse: number;
+    mape: number;
+    smape: number;
+    rSquared: number;
+  }[];
 }
 
 export interface RegressionResult {
@@ -656,12 +676,278 @@ export function computeFiveYearAnalysis(rows: DailyMarketRow[]): FiveYearAnalysi
   };
 }
 
-// --- Short-Term Forecast: Damped Holt Exponential Smoothing + Walk-Forward Benchmark ---
+// --- Leakage-Free Weather-Aware Seasonal ARX (Ridge Regression) Helper ---
+function solveLinearSystem(A: number[][], b: number[]): number[] | null {
+  const n = A.length;
+  const M = A.map((row, i) => [...row, b[i]]);
+  for (let col = 0; col < n; col++) {
+    let pivotRow = col;
+    let maxAbs = Math.abs(M[col][col]);
+    for (let r = col + 1; r < n; r++) {
+      const val = Math.abs(M[r][col]);
+      if (val > maxAbs) {
+        maxAbs = val;
+        pivotRow = r;
+      }
+    }
+    if (maxAbs < 1e-10) return null;
+    if (pivotRow !== col) {
+      const tmp = M[col];
+      M[col] = M[pivotRow];
+      M[pivotRow] = tmp;
+    }
+    const pivot = M[col][col];
+    for (let j = col; j <= n; j++) M[col][j] /= pivot;
+    for (let r = 0; r < n; r++) {
+      if (r === col) continue;
+      const factor = M[r][col];
+      if (factor === 0) continue;
+      for (let j = col; j <= n; j++) {
+        M[r][j] -= factor * M[col][j];
+      }
+    }
+  }
+  return M.map((row) => row[n]);
+}
+
+function dayOfYearFromIso(iso: string): number {
+  const parts = iso.split('-').map(Number);
+  if (parts.length !== 3 || parts.some((x) => !Number.isFinite(x))) return 1;
+  const dt = Date.UTC(parts[0], parts[1] - 1, parts[2]);
+  const start = Date.UTC(parts[0], 0, 1);
+  return Math.max(1, Math.floor((dt - start) / 86400000) + 1);
+}
+
+interface FittedArxModel {
+  weights: number[];
+  means: number[];
+  stds: number[];
+  yMean: number;
+  yStd: number;
+  sigma: number;
+}
+
+function buildArxFeatures(
+  pLag1: number,
+  pLag7: number,
+  ma7Lag1: number,
+  doy: number,
+  rain7Lag1: number,
+  temp7Lag1: number,
+  arr7Lag1: number
+): number[] {
+  const angle = ((doy - 1) / 365.25) * Math.PI * 2;
+  return [
+    pLag1,
+    pLag7,
+    ma7Lag1,
+    Math.sin(angle),
+    Math.cos(angle),
+    Math.sin(2 * angle),
+    Math.cos(2 * angle),
+    rain7Lag1,
+    temp7Lag1,
+    arr7Lag1,
+  ];
+}
+
+function fitWeatherSeasonalArx(trainRows: DailyMarketRow[], ridgeLambda = 2.0): FittedArxModel | null {
+  if (trainRows.length < 30) return null;
+  const rawX: number[][] = [];
+  const rawY: number[] = [];
+
+  for (let t = 7; t < trainRows.length; t++) {
+    let sumP = 0;
+    let sumR = 0;
+    let sumT = 0;
+    let sumA = 0;
+    for (let k = t - 7; k < t; k++) {
+      sumP += trainRows[k].modalPrice;
+      sumR += trainRows[k].rainfallMm;
+      sumT += trainRows[k].tempC;
+      sumA += trainRows[k].arrivalsTonnes;
+    }
+    const doy = dayOfYearFromIso(trainRows[t].date);
+    rawX.push(
+      buildArxFeatures(
+        trainRows[t - 1].modalPrice,
+        trainRows[t - 7].modalPrice,
+        sumP / 7,
+        doy,
+        sumR,
+        sumT / 7,
+        sumA / 7
+      )
+    );
+    rawY.push(trainRows[t].modalPrice);
+  }
+
+  const m = rawX.length;
+  const p = rawX[0].length;
+  const means = new Array<number>(p).fill(0);
+  const stds = new Array<number>(p).fill(1);
+  for (let j = 0; j < p; j++) {
+    let s = 0;
+    for (let i = 0; i < m; i++) s += rawX[i][j];
+    means[j] = s / m;
+    let v = 0;
+    for (let i = 0; i < m; i++) v += Math.pow(rawX[i][j] - means[j], 2);
+    stds[j] = Math.max(1e-6, Math.sqrt(v / m));
+  }
+
+  const yMean = rawY.reduce((s, v) => s + v, 0) / m;
+  const yVar = rawY.reduce((s, v) => s + Math.pow(v - yMean, 2), 0) / m;
+  const yStd = Math.max(1e-6, Math.sqrt(yVar));
+
+  // Design matrix with intercept at column 0
+  const dim = p + 1;
+  const XtX: number[][] = Array.from({ length: dim }, () => new Array<number>(dim).fill(0));
+  const Xty = new Array<number>(dim).fill(0);
+
+  for (let i = 0; i < m; i++) {
+    const z = new Array<number>(dim);
+    z[0] = 1;
+    for (let j = 0; j < p; j++) z[j + 1] = (rawX[i][j] - means[j]) / stds[j];
+    const yNorm = (rawY[i] - yMean) / yStd;
+    for (let r = 0; r < dim; r++) {
+      Xty[r] += z[r] * yNorm;
+      for (let c = r; c < dim; c++) {
+        XtX[r][c] += z[r] * z[c];
+      }
+    }
+  }
+  for (let r = 0; r < dim; r++) {
+    for (let c = 0; c < r; c++) XtX[r][c] = XtX[c][r];
+    if (r > 0) XtX[r][r] += ridgeLambda;
+  }
+
+  const weights = solveLinearSystem(XtX, Xty);
+  if (!weights) return null;
+
+  // Compute in-sample 1-step residual std on recent tail (fallback only; walk-forward sigma is preferred)
+  let sqSum = 0;
+  const tailStart = Math.max(0, m - 60);
+  for (let i = tailStart; i < m; i++) {
+    let yHatNorm = weights[0];
+    for (let j = 0; j < p; j++) {
+      yHatNorm += weights[j + 1] * ((rawX[i][j] - means[j]) / stds[j]);
+    }
+    const yHat = yMean + yHatNorm * yStd;
+    const err = rawY[i] - yHat;
+    sqSum += err * err;
+  }
+  const sigma = Math.max(15, Math.sqrt(sqSum / Math.max(1, m - tailStart)));
+
+  return { weights, means, stds, yMean, yStd, sigma };
+}
+
+function predictArxMultiStep(
+  model: FittedArxModel,
+  historyRows: DailyMarketRow[],
+  steps: number
+): number[] {
+  const n = historyRows.length;
+  const priceBuf = historyRows.slice(-14).map((r) => r.modalPrice);
+  const last7 = historyRows.slice(-7);
+  const rain7 = last7.reduce((s, r) => s + r.rainfallMm, 0);
+  const temp7 = last7.reduce((s, r) => s + r.tempC, 0) / Math.max(1, last7.length);
+  const arr7 = last7.reduce((s, r) => s + r.arrivalsTonnes, 0) / Math.max(1, last7.length);
+  const lastDateMs = new Date(`${historyRows[n - 1].date}T00:00:00Z`).getTime();
+
+  const preds: number[] = [];
+  for (let h = 1; h <= steps; h++) {
+    const fDate = new Date(lastDateMs + h * 86400000);
+    const doy = dayOfYearFromIso(formatDateISO(fDate));
+    const len = priceBuf.length;
+    const pLag1 = priceBuf[len - 1];
+    const pLag7 = priceBuf[Math.max(0, len - 7)];
+    const ma7Slice = priceBuf.slice(Math.max(0, len - 7));
+    const ma7Lag1 = ma7Slice.reduce((s, v) => s + v, 0) / ma7Slice.length;
+
+    // Gentle mean-reversion decay on lagged rainfall over longer horizons (no future weather peeking!)
+    const decay = Math.pow(0.92, h - 1);
+    const feat = buildArxFeatures(pLag1, pLag7, ma7Lag1, doy, rain7 * decay, temp7, arr7);
+    let yNorm = model.weights[0];
+    for (let j = 0; j < feat.length; j++) {
+      yNorm += model.weights[j + 1] * ((feat[j] - model.means[j]) / model.stds[j]);
+    }
+    const rawPred = model.yMean + yNorm * model.yStd;
+    // Stability clamp within realistic ±45% band around last observed price to prevent recursive explosion
+    const anchor = historyRows[n - 1].modalPrice;
+    const clamped = Math.max(Math.max(200, anchor * 0.55), Math.min(anchor * 1.45, rawPred));
+    preds.push(clamped);
+    priceBuf.push(clamped);
+  }
+  return preds;
+}
+
+function runDampedHolt(series: number[], steps: number, alpha = 0.42, beta = 0.14, phi = 0.88) {
+  let level = series[0];
+  let trend =
+    series.length > 1
+      ? (series[Math.min(6, series.length - 1)] - series[0]) / Math.min(6, series.length - 1)
+      : 0;
+  const oneStepResiduals: number[] = [];
+
+  for (let t = 1; t < series.length; t++) {
+    const fitted = level + phi * trend;
+    oneStepResiduals.push(series[t] - fitted);
+    const prevLevel = level;
+    level = alpha * series[t] + (1 - alpha) * (level + phi * trend);
+    trend = beta * (level - prevLevel) + (1 - beta) * phi * trend;
+  }
+
+  const preds: number[] = [];
+  let phiSum = 0;
+  for (let h = 1; h <= steps; h++) {
+    phiSum += Math.pow(phi, h);
+    preds.push(Math.max(200, level + phiSum * trend));
+  }
+
+  const lastRes = oneStepResiduals.slice(-60);
+  const meanR = lastRes.reduce((s, v) => s + v, 0) / Math.max(1, lastRes.length);
+  const varR = lastRes.reduce((s, v) => s + Math.pow(v - meanR, 2), 0) / Math.max(1, lastRes.length);
+  const sigma = Math.max(15, Math.sqrt(varR));
+
+  return { preds, sigma };
+}
+
+function computeRegressionMetrics(actuals: number[], preds: number[]) {
+  const n = Math.max(1, actuals.length);
+  let absSum = 0;
+  let sqSum = 0;
+  let mapeSum = 0;
+  let smapeSum = 0;
+  const meanActual = actuals.reduce((s, v) => s + v, 0) / n;
+  let ssTot = 0;
+
+  for (let i = 0; i < actuals.length; i++) {
+    const a = actuals[i];
+    const p = preds[i];
+    const e = a - p;
+    absSum += Math.abs(e);
+    sqSum += e * e;
+    mapeSum += Math.abs(e) / Math.max(1, Math.abs(a));
+    smapeSum += (2 * Math.abs(e)) / (Math.abs(a) + Math.abs(p) + 1e-6);
+    ssTot += Math.pow(a - meanActual, 2);
+  }
+
+  const mae = Math.round(absSum / n);
+  const rmse = Math.round(Math.sqrt(sqSum / n));
+  const mape = Number(((mapeSum / n) * 100).toFixed(2));
+  const smape = Number(((smapeSum / n) * 100).toFixed(2));
+  const rSquared = ssTot > 1e-6 ? Number((1 - sqSum / ssTot).toFixed(4)) : 0;
+
+  return { mae, rmse, mape, smape, rSquared };
+}
+
+// --- Short-Term Forecast: Weather-Aware Seasonal ARX + Damped Holt Ensemble + Walk-Forward Benchmark ---
 export function computeShortTermForecast(
   rows: DailyMarketRow[],
   horizonDays: 7 | 15 | 30 = 15
 ): ShortTermForecastResult {
   const recent = rows.slice(-150);
+  const trainHistory = rows.slice(-420); // Up to ~14 months for seasonal harmonics without look-ahead
   const prices = recent.map((r) => r.modalPrice);
   const n = prices.length;
 
@@ -669,100 +955,111 @@ export function computeShortTermForecast(
   const beta = 0.14;
   const phi = 0.88; // damping factor
 
-  // Helper to run Damped Holt one-step & h-step ahead
-  function dampedHoltForecast(series: number[], steps: number) {
-    let level = series[0];
-    let trend = series.length > 1 ? (series[Math.min(6, series.length - 1)] - series[0]) / Math.min(6, series.length - 1) : 0;
-    const oneStepResiduals: number[] = [];
-
-    for (let t = 1; t < series.length; t++) {
-      const fitted = level + phi * trend;
-      oneStepResiduals.push(series[t] - fitted);
-      const prevLevel = level;
-      level = alpha * series[t] + (1 - alpha) * (level + phi * trend);
-      trend = beta * (level - prevLevel) + (1 - beta) * phi * trend;
-    }
-
-    const preds: number[] = [];
-    let phiSum = 0;
-    for (let h = 1; h <= steps; h++) {
-      phiSum += Math.pow(phi, h);
-      preds.push(Math.max(200, level + phiSum * trend));
-    }
-
-    // Empirical residual std for 80% interval
-    const lastRes = oneStepResiduals.slice(-60);
-    const meanR = lastRes.reduce((s, v) => s + v, 0) / Math.max(1, lastRes.length);
-    const varR = lastRes.reduce((s, v) => s + Math.pow(v - meanR, 2), 0) / Math.max(1, lastRes.length);
-    const sigma = Math.max(15, Math.sqrt(varR));
-
-    return { preds, sigma };
-  }
-
-  // Walk-forward benchmark over last 60 days (1-step ahead comparison)
+  // Walk-forward benchmark over last 60 days (strictly out-of-sample 1-step ahead)
   const evalWindow = Math.min(60, Math.max(10, n - 20));
   const startIdx = n - evalWindow;
+  const fullStartIdx = rows.length - evalWindow;
 
-  let holtAbs = 0, holtSq = 0, holtSmape = 0;
-  let maAbs = 0, maSq = 0, maSmape = 0;
-  let naiveAbs = 0, naiveSq = 0, naiveSmape = 0;
+  // Fit Weather-Aware Seasonal ARX strictly on data BEFORE the evaluation window (zero leakage!)
+  const arxPreWindowTrain = rows.slice(Math.max(0, fullStartIdx - 365), fullStartIdx);
+  const arxEvalModel = fitWeatherSeasonalArx(arxPreWindowTrain, 2.0);
+
+  const actuals: number[] = [];
+  const holtPredsEval: number[] = [];
+  const arxPredsEval: number[] = [];
+  const ensemblePredsEval: number[] = [];
+  const maPredsEval: number[] = [];
+  const naivePredsEval: number[] = [];
 
   // Incremental Holt state up to startIdx
   let hLevel = prices[0];
-  let hTrend = prices.length > 1 ? (prices[Math.min(6, prices.length - 1)] - prices[0]) / Math.min(6, prices.length - 1) : 0;
+  let hTrend =
+    prices.length > 1
+      ? (prices[Math.min(6, prices.length - 1)] - prices[0]) / Math.min(6, prices.length - 1)
+      : 0;
   for (let t = 1; t < startIdx; t++) {
     const prevL = hLevel;
     hLevel = alpha * prices[t] + (1 - alpha) * (hLevel + phi * hTrend);
     hTrend = beta * (hLevel - prevL) + (1 - beta) * phi * hTrend;
   }
 
-  for (let t = startIdx; t < n; t++) {
+  for (let i = 0; i < evalWindow; i++) {
+    const t = startIdx + i;
+    const fullT = fullStartIdx + i;
     const actual = prices[t];
     const holtPred = hLevel + phi * hTrend;
     const maSlice = prices.slice(Math.max(0, t - 7), t);
     const maPred = maSlice.reduce((s, v) => s + v, 0) / maSlice.length;
     const naivePred = prices[t - 1];
 
-    const addErr = (pred: number, kind: 'holt' | 'ma' | 'naive') => {
-      const e = Math.abs(actual - pred);
-      const sm = (2 * e) / (Math.abs(actual) + Math.abs(pred) + 1e-6);
-      if (kind === 'holt') { holtAbs += e; holtSq += e * e; holtSmape += sm; }
-      if (kind === 'ma') { maAbs += e; maSq += e * e; maSmape += sm; }
-      if (kind === 'naive') { naiveAbs += e; naiveSq += e * e; naiveSmape += sm; }
-    };
+    let arxPred = holtPred;
+    if (arxEvalModel && fullT >= 7) {
+      const sliceForStep = rows.slice(fullT - 7, fullT);
+      const stepPred = predictArxMultiStep(arxEvalModel, sliceForStep, 1)[0];
+      if (Number.isFinite(stepPred)) arxPred = stepPred;
+    }
+    const ensPred = 0.55 * arxPred + 0.45 * holtPred;
 
-    addErr(holtPred, 'holt');
-    addErr(maPred, 'ma');
-    addErr(naivePred, 'naive');
+    actuals.push(actual);
+    holtPredsEval.push(holtPred);
+    arxPredsEval.push(arxPred);
+    ensemblePredsEval.push(ensPred);
+    maPredsEval.push(maPred);
+    naivePredsEval.push(naivePred);
 
     const prevL = hLevel;
     hLevel = alpha * actual + (1 - alpha) * (hLevel + phi * hTrend);
     hTrend = beta * (hLevel - prevL) + (1 - beta) * phi * hTrend;
   }
 
-  const benchmarks: BenchmarkRow[] = [
-    {
-      model: 'Damped Holt Trend (Active)',
-      mae: Math.round(holtAbs / evalWindow),
-      rmse: Math.round(Math.sqrt(holtSq / evalWindow)),
-      smape: Number(((holtSmape / evalWindow) * 100).toFixed(2)),
-    },
-    {
-      model: '7-Day Moving Average',
-      mae: Math.round(maAbs / evalWindow),
-      rmse: Math.round(Math.sqrt(maSq / evalWindow)),
-      smape: Number(((maSmape / evalWindow) * 100).toFixed(2)),
-    },
-    {
-      model: 'Naive (Last Price)',
-      mae: Math.round(naiveAbs / evalWindow),
-      rmse: Math.round(Math.sqrt(naiveSq / evalWindow)),
-      smape: Number(((naiveSmape / evalWindow) * 100).toFixed(2)),
-    },
+  const holtM = computeRegressionMetrics(actuals, holtPredsEval);
+  const arxM = computeRegressionMetrics(actuals, arxPredsEval);
+  const ensM = computeRegressionMetrics(actuals, ensemblePredsEval);
+  const maM = computeRegressionMetrics(actuals, maPredsEval);
+  const naiveM = computeRegressionMetrics(actuals, naivePredsEval);
+
+  type ModelId = 'arx' | 'ensemble' | 'holt' | 'ma' | 'naive';
+  const candidateList: { id: ModelId; label: string; metrics: ReturnType<typeof computeRegressionMetrics> }[] = [
+    { id: 'ensemble', label: 'Holt + Weather ARX Ensemble', metrics: ensM },
+    { id: 'arx', label: 'Weather-Aware Seasonal ARX (Ridge)', metrics: arxM },
+    { id: 'holt', label: 'Damped Holt Trend', metrics: holtM },
+    { id: 'ma', label: '7-Day Moving Average', metrics: maM },
+    { id: 'naive', label: 'Naive (Last Price)', metrics: naiveM },
   ];
 
+  // Select best active forecasting model among forecast-capable models (arx / ensemble / holt) by lowest out-of-sample RMSE
+  const forecastCapable = candidateList.filter((c) => c.id === 'arx' || c.id === 'ensemble' || c.id === 'holt');
+  forecastCapable.sort((a, b) => a.metrics.rmse - b.metrics.rmse);
+  const winner = forecastCapable[0];
+
+  const sortedBenchmarks = [...candidateList].sort((a, b) => a.metrics.rmse - b.metrics.rmse);
+  const benchmarks: BenchmarkRow[] = sortedBenchmarks.map((c) => ({
+    model: c.id === winner.id ? `${c.label} (Active)` : c.label,
+    mae: c.metrics.mae,
+    rmse: c.metrics.rmse,
+    smape: c.metrics.smape,
+    mape: c.metrics.mape,
+    rSquared: c.metrics.rSquared,
+  }));
+
+  // Fit final models on full available history for future horizonDays forecast
+  const holtOut = runDampedHolt(prices, horizonDays, alpha, beta, phi);
+  const fullArxModel = fitWeatherSeasonalArx(trainHistory, 2.0);
+  const arxPreds = fullArxModel ? predictArxMultiStep(fullArxModel, trainHistory, horizonDays) : holtOut.preds;
+
+  const preds: number[] = [];
+  for (let h = 0; h < horizonDays; h++) {
+    if (winner.id === 'arx') {
+      preds.push(arxPreds[h]);
+    } else if (winner.id === 'ensemble') {
+      preds.push(0.55 * arxPreds[h] + 0.45 * holtOut.preds[h]);
+    } else {
+      preds.push(holtOut.preds[h]);
+    }
+  }
+  const sigma = Math.max(15, winner.metrics.rmse || holtOut.sigma);
+
   // Build chart series: last 35 historical days + future horizonDays
-  const { preds, sigma } = dampedHoltForecast(prices, horizonDays);
   const histSlice = recent.slice(-35);
   const series: ForecastPoint[] = histSlice.map((r, idx) => {
     const globalIdx = recent.length - histSlice.length + idx;
@@ -805,10 +1102,92 @@ export function computeShortTermForecast(
     endForecastPrice,
     pctChange,
     benchmarks,
+    selectedModel: winner.label,
+    weatherAware: winner.id === 'arx' || winner.id === 'ensemble',
     alpha,
     beta,
     phi,
   };
+}
+
+/**
+ * Multi-horizon leakage-free expanding-window walk-forward cross-validation.
+ * Evaluates true multi-step predictions (7d, 15d, 30d) across stepped historical origins
+ * where each model is trained strictly on rows[0..origin] with zero look-ahead leakage.
+ */
+export function evaluateForecastModelsWalkForward(
+  rows: DailyMarketRow[],
+  horizons: (7 | 15 | 30)[] = [7, 15, 30]
+): MultiHorizonModelEval[] {
+  const results: MultiHorizonModelEval[] = [];
+  if (rows.length < 400) return results;
+
+  for (const horizon of horizons) {
+    const stepDays = horizon === 7 ? 15 : horizon === 15 ? 20 : 30;
+    const minOrigin = Math.max(365, rows.length - 365);
+    const maxOrigin = rows.length - horizon - 1;
+
+    const actuals: number[] = [];
+    const predsByModel: Record<string, number[]> = {
+      'Weather-Aware Seasonal ARX (Ridge)': [],
+      'Holt + Weather ARX Ensemble': [],
+      'Damped Holt Trend': [],
+      '7-Day Moving Average': [],
+      'Naive (Last Price)': [],
+    };
+    let inBandCount = 0;
+    let originsCount = 0;
+
+    for (let origin = minOrigin; origin <= maxOrigin; origin += stepDays) {
+      const trainSlice = rows.slice(Math.max(0, origin - 420), origin + 1);
+      const trainPrices = trainSlice.slice(-150).map((r) => r.modalPrice);
+      const holtOut = runDampedHolt(trainPrices, horizon);
+      const arxModel = fitWeatherSeasonalArx(trainSlice, 2.0);
+      const arxPreds = arxModel ? predictArxMultiStep(arxModel, trainSlice, horizon) : holtOut.preds;
+      const last7Mean =
+        trainPrices.slice(-7).reduce((s, v) => s + v, 0) / Math.max(1, Math.min(7, trainPrices.length));
+      const lastPrice = trainPrices[trainPrices.length - 1];
+      const sigma = Math.max(15, arxModel ? arxModel.sigma : holtOut.sigma);
+
+      originsCount++;
+      for (let h = 1; h <= horizon; h++) {
+        const actual = rows[origin + h].modalPrice;
+        const pArx = arxPreds[h - 1];
+        const pHolt = holtOut.preds[h - 1];
+        const pEns = 0.55 * pArx + 0.45 * pHolt;
+
+        actuals.push(actual);
+        predsByModel['Weather-Aware Seasonal ARX (Ridge)'].push(pArx);
+        predsByModel['Holt + Weather ARX Ensemble'].push(pEns);
+        predsByModel['Damped Holt Trend'].push(pHolt);
+        predsByModel['7-Day Moving Average'].push(last7Mean);
+        predsByModel['Naive (Last Price)'].push(lastPrice);
+
+        const halfBand = 1.2816 * sigma * Math.sqrt(h) * 0.72;
+        if (actual >= pEns - halfBand && actual <= pEns + halfBand) {
+          inBandCount++;
+        }
+      }
+    }
+
+    const models = Object.entries(predsByModel)
+      .map(([model, preds]) => ({
+        model,
+        ...computeRegressionMetrics(actuals, preds),
+      }))
+      .sort((a, b) => a.rmse - b.rmse);
+
+    results.push({
+      horizonDays: horizon,
+      originsEvaluated: originsCount,
+      totalPoints: actuals.length,
+      selectedModel: models[0]?.model || 'Damped Holt Trend',
+      coverage80Pct: Number(((inBandCount / Math.max(1, actuals.length)) * 100).toFixed(1)),
+      models,
+    });
+  }
+
+  return results;
 }
 
 // --- Data Science Lab: Descriptive Stats, Pearson r, OLS, Z/IQR Anomalies, Supply-Demand ---

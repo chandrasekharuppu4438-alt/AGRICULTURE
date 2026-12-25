@@ -28,10 +28,13 @@ import {
   apiLoginRoleUser,
   apiLogoutRoleUser,
   apiPostBuyerRequirement,
+  apiRefreshRoleSession,
   apiRegisterBuyerCompany,
   apiRegisterRoleUser,
   apiUpdateMarketplaceOffer,
   fetchMarketplaceState,
+  getRoleSessionUser,
+  subscribeRoleSession,
 } from '../lib/liveApi';
 
 export type WorkspaceRole = 'farmer' | 'buyer' | 'admin';
@@ -76,7 +79,8 @@ export const BuyerMarketplacePanel: React.FC<BuyerMarketplacePanelProps> = ({
   const [loadingState, setLoadingState] = useState(false);
 
   // In-memory Role Session (Token held in liveApi.ts memory only — never localStorage)
-  const [sessionUser, setSessionUser] = useState<ApiAuthUser | null>(null);
+  const [sessionUser, setSessionUser] = useState<ApiAuthUser | null>(() => getRoleSessionUser());
+  const [refreshingSession, setRefreshingSession] = useState(false);
   const [adminStatus, setAdminStatus] = useState<{ adminConfigured: boolean; viaEnv: boolean }>({
     adminConfigured: false,
     viaEnv: false,
@@ -124,6 +128,23 @@ export const BuyerMarketplacePanel: React.FC<BuyerMarketplacePanelProps> = ({
   useEffect(() => {
     void refreshMarketplace();
   }, [refreshMarketplace]);
+
+  useEffect(() => {
+    return subscribeRoleSession((nextUser) => {
+      setSessionUser(nextUser);
+    });
+  }, []);
+
+  // Proactively rotate active Bearer token every 45 minutes before the 2-hour expiry
+  useEffect(() => {
+    if (!sessionUser) return;
+    const timer = window.setInterval(() => {
+      void apiRefreshRoleSession().catch(() => {
+        // Session cleared automatically on 401
+      });
+    }, 45 * 60 * 1000);
+    return () => window.clearInterval(timer);
+  }, [sessionUser]);
 
   useEffect(() => {
     setReqPrice(Math.round(latestPrice * 1.05));
@@ -217,6 +238,26 @@ export const BuyerMarketplacePanel: React.FC<BuyerMarketplacePanelProps> = ({
     setSessionUser(null);
     setBuyerActionMsg({ ok: true, text: 'Signed out. In-memory session token revoked.' });
     await refreshMarketplace();
+  };
+
+  const handleRefreshSession = async () => {
+    setRefreshingSession(true);
+    setBuyerActionMsg(null);
+    try {
+      const res = await apiRefreshRoleSession();
+      setSessionUser(res.user);
+      setBuyerActionMsg({
+        ok: true,
+        text: `Session token rotated for ${res.user.name} (${res.user.role.toUpperCase()}); previous token jti revoked on server.`,
+      });
+    } catch (err) {
+      setBuyerActionMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Session refresh failed. Please sign in again.',
+      });
+    } finally {
+      setRefreshingSession(false);
+    }
   };
 
   const handleRegisterBuyer = async (e: React.FormEvent) => {
@@ -404,14 +445,25 @@ export const BuyerMarketplacePanel: React.FC<BuyerMarketplacePanelProps> = ({
             )}
           </div>
           {sessionUser && (
-            <button
-              type="button"
-              onClick={handleLogout}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-stone-300 bg-white hover:bg-stone-100 text-stone-700 font-semibold cursor-pointer"
-            >
-              <LogOut className="w-3.5 h-3.5" />
-              Switch / Sign Out
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={refreshingSession}
+                onClick={() => void handleRefreshSession()}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-emerald-300 bg-white hover:bg-emerald-50 text-[#0F5132] font-semibold cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${refreshingSession ? 'animate-spin' : ''}`} />
+                {refreshingSession ? 'Rotating…' : 'Refresh Session'}
+              </button>
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-stone-300 bg-white hover:bg-stone-100 text-stone-700 font-semibold cursor-pointer"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                Switch / Sign Out
+              </button>
+            </div>
           )}
         </div>
 

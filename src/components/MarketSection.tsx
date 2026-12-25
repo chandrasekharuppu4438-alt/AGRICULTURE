@@ -256,11 +256,11 @@ export const MarketSection: React.FC<MarketSectionProps> = ({
               <div>
                 <h2 className="text-base font-bold font-display text-stone-900">
                   {lang === 'te'
-                    ? `${commodity.teluguName} స్వల్పకాలిక ధర అంచనా (Damped Holt + 80% బ్యాండ్)`
-                    : `${commodity.name} Short-Term Forecast (Damped Holt + 80% Empirical Band)`}
+                    ? `${commodity.teluguName} స్వల్పకాలిక ధర అంచనా (${forecast.selectedModel || 'Damped Holt'} + 80% బ్యాండ్)`
+                    : `${commodity.name} Short-Term Forecast (${forecast.selectedModel || 'Damped Holt'} + 80% Empirical Band)`}
                 </h2>
                 <p className="text-xs text-stone-500 mt-0.5">
-                  α={forecast.alpha} · β={forecast.beta} · φ={forecast.phi} · {horizon}-day target: ₹{forecast.endForecastPrice.toLocaleString('en-IN')}/q ({forecast.pctChange >= 0 ? '+' : ''}{forecast.pctChange}%)
+                  {forecast.weatherAware ? 'Weather & seasonal ARX active · ' : ''}α={forecast.alpha} · β={forecast.beta} · φ={forecast.phi} · {horizon}-day target: ₹{forecast.endForecastPrice.toLocaleString('en-IN')}/q ({forecast.pctChange >= 0 ? '+' : ''}{forecast.pctChange}%)
                 </p>
               </div>
               <div className="inline-flex items-center gap-1 p-1 rounded-lg bg-stone-100 border border-stone-200">
@@ -375,6 +375,7 @@ export const MarketSection: React.FC<MarketSectionProps> = ({
                       <th className="py-2 text-right font-medium">MAE (₹/q)</th>
                       <th className="py-2 text-right font-medium">RMSE (₹/q)</th>
                       <th className="py-2 text-right font-medium">sMAPE (%)</th>
+                      <th className="py-2 text-right font-medium">R²</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-stone-100 font-mono tabular-nums">
@@ -384,6 +385,7 @@ export const MarketSection: React.FC<MarketSectionProps> = ({
                         <td className="py-2.5 text-right">₹{b.mae.toLocaleString('en-IN')}</td>
                         <td className="py-2.5 text-right">₹{b.rmse.toLocaleString('en-IN')}</td>
                         <td className="py-2.5 text-right">{b.smape.toFixed(2)}%</td>
+                        <td className="py-2.5 text-right">{b.rSquared !== undefined ? b.rSquared.toFixed(2) : '—'}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -499,10 +501,20 @@ export const MarketSection: React.FC<MarketSectionProps> = ({
                       {agmarknetSync.error}
                     </div>
                   ) : (
-                    <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-950">
-                      Synced {agmarknetSync.totalStateRecords || 0} {stateName} rows via{' '}
-                      <span className="font-mono">{agmarknetSync.filterUsed}</span> ·{' '}
-                      <strong>{agmarknetSync.matchedCount || 0} matched</strong> for {district.name} / {commodity.name}.
+                    <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-950 space-y-1">
+                      <div>
+                        Synced {agmarknetSync.totalStateRecords || 0} {stateName} rows via{' '}
+                        <span className="font-mono">{agmarknetSync.filterUsed}</span> ·{' '}
+                        <strong>{agmarknetSync.matchedCount || 0} matched</strong> for {district.name} / {commodity.name}.
+                      </div>
+                      <div className="text-[11px] text-emerald-800/90 font-mono">
+                        {agmarknetSync.latestRecordDate ? `Latest record: ${agmarknetSync.latestRecordDate} · ` : ''}
+                        {agmarknetSync.cached ? `Cache (${agmarknetSync.freshnessMinutes ?? 0}m old)` : 'Live fetch'}
+                        {agmarknetSync.stale ? ' · STALE FALLBACK' : ''}
+                      </div>
+                      {agmarknetSync.warning && (
+                        <div className="text-[11px] text-amber-800 font-sans">{agmarknetSync.warning}</div>
+                      )}
                     </div>
                   )}
 

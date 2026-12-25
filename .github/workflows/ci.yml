@@ -1,0 +1,50 @@
+name: AgriMarket Intelligence AI 2.0 CI
+
+on:
+  push:
+    branches: ['main', 'feature/**']
+  pull_request:
+    branches: ['main']
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install dependencies (frozen Bun lockfile)
+        run: bun install --frozen-lockfile
+
+      - name: Check Node native TypeScript server syntax
+        run: >
+          node --check
+          server.ts
+          server/phase1Repository.ts
+          server/firestoreAdmin.ts
+          server/firestoreRepository.ts
+          server/firestoreProcurementStore.ts
+          server/migrateToFirestore.ts
+          server/securityConfig.ts
+          server/rateLimiter.ts
+          server/procurementService.ts
+
+      - name: TypeScript type check
+        run: bun run lint
+
+      - name: Validate Firestore Security Rules
+        run: npx eslint firestore.rules
+
+      - name: Build production bundle
+        run: bun run build
+
+      - name: Run Phase 1, Phase 2 & Phase 3 automated test suites
+        run: bun run test

@@ -87,13 +87,20 @@ export const CyberTestingPanel: React.FC<CyberTestingPanelProps> = ({
   const [qaRunning, setQaRunning] = useState(false);
   const [qaResults, setQaResults] = useState<QaCaseResult[]>([]);
   const [liveServerEvents, setLiveServerEvents] = useState<LiveServerSecurityEvent[]>([]);
+  const [serverEventsError, setServerEventsError] = useState<string | null>(null);
 
   const handleRefreshServerEvents = async () => {
+    setServerEventsError(null);
     try {
       const evts = await fetchLiveServerSecurityEvents();
       setLiveServerEvents(evts);
-    } catch {
-      // ignore transient error
+    } catch (err) {
+      setLiveServerEvents([]);
+      setServerEventsError(
+        err instanceof Error
+          ? `${err.message} — Sign in as Admin in the Direct Sell & Marketplace panel to inspect live security events.`
+          : 'Admin authorization is required to inspect live security events.'
+      );
     }
   };
 
@@ -1004,7 +1011,11 @@ export const CyberTestingPanel: React.FC<CyberTestingPanelProps> = ({
           </button>
         </div>
 
-        {liveServerEvents.length === 0 ? (
+        {serverEventsError ? (
+          <div className="rounded-xl bg-amber-50 border border-amber-200 p-3.5 text-xs text-amber-950">
+            {serverEventsError}
+          </div>
+        ) : liveServerEvents.length === 0 ? (
           <div className="rounded-xl bg-stone-50 border border-stone-200 p-3.5 text-xs text-stone-500">
             No live server rejections recorded yet. Run the T1–T10 QA Suite above or test role-protected actions in the Marketplace tab to observe real server events.
           </div>

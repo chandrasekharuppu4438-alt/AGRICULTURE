@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
   Check,
@@ -7,16 +7,25 @@ import {
   Cpu,
   Droplets,
   KeyRound,
+  RefreshCw,
   Send,
+  ShieldOff,
   Thermometer,
 } from 'lucide-react';
 import { CommodityInfo, DistrictInfo } from '../data/masterData';
 import { Lang } from '../data/i18n';
 import {
+  ApiAuthUser,
   IotDeviceCredentials,
+  IotDeviceSummary,
   IotReading,
+  fetchIotDevices,
+  fetchIotReadings,
+  getRoleSessionUser,
   postIotReading,
   registerIotDevice,
+  revokeIotDevice,
+  subscribeRoleSession,
 } from '../lib/liveApi';
 
 interface IotSensorPanelProps {
@@ -34,7 +43,10 @@ export const IotSensorPanel: React.FC<IotSensorPanelProps> = ({
   latestReading,
   onNewReading,
 }) => {
+  const [roleUser, setRoleUser] = useState<ApiAuthUser | null>(() => getRoleSessionUser());
   const [device, setDevice] = useState<IotDeviceCredentials | null>(null);
+  const [savedDevices, setSavedDevices] = useState<IotDeviceSummary[]>([]);
+  const [loadingSaved, setLoadingSaved] = useState(false);
   const [provisioning, setProvisioning] = useState(false);
   const [sending, setSending] = useState(false);
   const [readings, setReadings] = useState<IotReading[]>([]);
@@ -42,11 +54,43 @@ export const IotSensorPanel: React.FC<IotSensorPanelProps> = ({
   const [showSketch, setShowSketch] = useState(false);
   const [copiedSketch, setCopiedSketch] = useState(false);
 
+  const [revoking, setRevoking] = useState(false);
+
   // Field node simulated reading inputs (strict physical bounds validated on server)
   const [moisture, setMoisture] = useState<number>(48);
   const [temp, setTemp] = useState<number>(31.4);
   const [humidity, setHumidity] = useState<number>(64);
   const [ph, setPh] = useState<number>(6.7);
+
+  const syncPersistedIot = useCallback(async () => {
+    const active = getRoleSessionUser();
+    if (!active || (active.role !== 'farmer' && active.role !== 'admin')) {
+      setSavedDevices([]);
+      setReadings([]);
+      return;
+    }
+    setLoadingSaved(true);
+    try {
+      const [devs, recs] = await Promise.all([fetchIotDevices(), fetchIotReadings()]);
+      setSavedDevices(devs);
+      setReadings(recs);
+      if (recs[0]) {
+        onNewReading(recs[0]);
+      }
+    } catch {
+      // Keep current state if session expired
+    } finally {
+      setLoadingSaved(false);
+    }
+  }, [onNewReading]);
+
+  useEffect(() => {
+    void syncPersistedIot();
+    return subscribeRoleSession((nextUser) => {
+      setRoleUser(nextUser);
+      void syncPersistedIot();
+    });
+  }, [syncPersistedIot]);
 
   const handleProvision = async () => {
     setProvisioning(true);
@@ -56,12 +100,38 @@ export const IotSensorPanel: React.FC<IotSensorPanelProps> = ({
       setDevice(creds);
       setStatusMsg({
         ok: true,
-        text: `Provisioned ESP32 node ${creds.deviceId.slice(0, 10)}… (scrypt device key stored on server).`,
+        text: `Provisioned ESP32 node ${creds.deviceId.slice(0, 10)}… (scrypt device key hash persisted on server).`,
       });
+      await syncPersistedIot();
     } catch (err) {
-      setStatusMsg({ ok: false, text: err instanceof Error ? err.message : 'Provisioning failed.' });
+      const rawMsg = err instanceof Error ? err.message : 'Provisioning failed.';
+      setStatusMsg({
+        ok: false,
+        text: rawMsg.includes('Sign in') || rawMsg.includes('Login') || rawMsg.includes('Forbidden')
+          ? `${rawMsg} Open the Direct Sell & Marketplace tab to sign in as a Farmer or Admin first.`
+          : rawMsg,
+      });
     } finally {
       setProvisioning(false);
+    }
+  };
+
+  const handleRevokeDevice = async (targetDeviceId?: string) => {
+    const idToRevoke = targetDeviceId || device?.deviceId;
+    if (!idToRevoke) return;
+    setRevoking(true);
+    setStatusMsg(null);
+    try {
+      await revokeIotDevice(idToRevoke);
+      setStatusMsg({
+        ok: true,
+        text: `Device ${idToRevoke.slice(0, 10)}… revoked. Subsequent telemetry packets with its key will be rejected with HTTP 401.`,
+      });
+      await syncPersistedIot();
+    } catch (err) {
+      setStatusMsg({ ok: false, text: err instanceof Error ? err.message : 'Revocation failed.' });
+    } finally {
+      setRevoking(false);
     }
   };
 
@@ -219,8 +289,19 @@ void loop() {
                 <span className="text-stone-500">x-device-key:</span> {device.deviceKey}
               </div>
             </div>
-            <div className="text-[10px] text-stone-500">
-              Server validates physical limits (Moisture 0–100%, Temp −10..70°C, Humidity 0–100%, pH 0–14) and rejects spoofed keys with HTTP 401.
+            <div className="flex items-center justify-between gap-2 pt-1">
+              <div className="text-[10px] text-stone-500">
+                Server validates physical limits (Moisture 0–100%, Temp −10..70°C, Humidity 0–100%, pH 0–14) and rejects spoofed or revoked keys with HTTP 401.
+              </div>
+              <button
+                type="button"
+                disabled={revoking}
+                onClick={() => void handleRevokeDevice()}
+                className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-rose-300 bg-rose-50 hover:bg-rose-100 text-[11px] font-semibold text-rose-800 cursor-pointer disabled:opacity-50"
+              >
+                <ShieldOff className="w-3 h-3" />
+                {revoking ? 'Revoking…' : 'Revoke Key'}
+              </button>
             </div>
           </div>
 
@@ -332,6 +413,55 @@ void loop() {
                 : ''}
             </p>
           </div>
+        </div>
+      )}
+
+      {/* Persisted IoT Devices for Signed-in Farmer/Admin */}
+      {roleUser && (roleUser.role === 'farmer' || roleUser.role === 'admin') && (
+        <div className="pt-3 border-t border-stone-100 space-y-2 text-xs">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-semibold text-stone-700">
+              Persisted IoT Devices ({savedDevices.length}) &amp; Readings ({readings.length})
+            </span>
+            <button
+              type="button"
+              disabled={loadingSaved}
+              onClick={() => void syncPersistedIot()}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-stone-300 bg-white hover:bg-stone-50 text-[11px] font-semibold text-stone-700 cursor-pointer"
+            >
+              <RefreshCw className={`w-3 h-3 ${loadingSaved ? 'animate-spin' : ''}`} />
+              Sync Devices
+            </button>
+          </div>
+          {savedDevices.length > 0 && (
+            <div className="divide-y divide-stone-100 border border-stone-200 rounded-lg overflow-hidden">
+              {savedDevices.slice(0, 5).map((dev) => (
+                <div
+                  key={dev.deviceId}
+                  className="px-3 py-2 bg-[#FAFBF9] flex flex-wrap items-center justify-between gap-2 text-[11px]"
+                >
+                  <div>
+                    <span className="font-semibold text-stone-900">{dev.label}</span>{' '}
+                    <span className="font-mono text-stone-500">({dev.deviceId.slice(0, 10)}…)</span> · {dev.district} ·{' '}
+                    <span className={dev.revoked ? 'text-rose-700 font-semibold' : 'text-[#0F5132] font-semibold'}>
+                      {dev.revoked ? 'REVOKED' : 'ACTIVE'}
+                    </span>
+                  </div>
+                  {!dev.revoked && (
+                    <button
+                      type="button"
+                      disabled={revoking}
+                      onClick={() => void handleRevokeDevice(dev.deviceId)}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-rose-300 bg-rose-50 text-rose-800 hover:bg-rose-100 font-semibold cursor-pointer"
+                    >
+                      <ShieldOff className="w-3 h-3" />
+                      Revoke
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 

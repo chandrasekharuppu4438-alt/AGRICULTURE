@@ -22,14 +22,14 @@ import type {
   SeasonGroup,
   SeasonProcurementRecord,
 } from '../src/lib/procurementTypes.ts';
+import { FileProcurementStore } from './firestoreProcurementStore.ts';
+import type {
+  PersistedProcurementSnapshot,
+  ProcurementPersistenceAdapter,
+} from './firestoreProcurementStore.ts';
+import { PersistenceUnavailableError } from './phase1Repository.ts';
 
-interface PersistedProcurementStore {
-  version: 1;
-  bootstrappedAt: string;
-  seasonalRecords: SeasonProcurementRecord[];
-  rbkRecords: RbkProcurementRecord[];
-  importHistory: ProcurementImportHistoryItem[];
-}
+type PersistedProcurementStore = PersistedProcurementSnapshot;
 
 const MAX_IMPORT_ROWS = 10_000;
 const MAX_IMPORT_BYTES = 2_500_000;
@@ -415,7 +415,7 @@ function seasonSortOrder(season: string): number {
 
 export class ProcurementService {
   private readonly workspaceRoot: string;
-  private readonly storePath: string;
+  private readonly adapter: ProcurementPersistenceAdapter;
   private seasonalRecords: SeasonProcurementRecord[] = [];
   private rbkRecords: RbkProcurementRecord[] = [];
   private importHistory: ProcurementImportHistoryItem[] = [];
@@ -424,10 +424,75 @@ export class ProcurementService {
   private rbkHashes = new Set<string>();
   private importedFileHashes = new Map<string, string>(); // fileHash -> batchId
 
-  constructor(workspaceRoot: string) {
+  private lastPersistError: string | null = null;
+  private initialized = false;
+  private initPromise: Promise<void> | null = null;
+
+  constructor(
+    workspaceRoot: string,
+    options?: {
+      dataStoreDir?: string;
+      adapter?: ProcurementPersistenceAdapter;
+      deferInit?: boolean;
+    }
+  ) {
     this.workspaceRoot = path.resolve(workspaceRoot);
-    this.storePath = path.resolve(this.workspaceRoot, 'data', 'procurement-store.json');
-    this.initialize();
+    if (options?.adapter) {
+      this.adapter = options.adapter;
+    } else {
+      const configuredDir = options?.dataStoreDir?.trim() || process.env.DATA_STORE_DIR?.trim();
+      const baseDir = configuredDir
+        ? path.resolve(configuredDir)
+        : path.resolve(this.workspaceRoot, 'data');
+      this.adapter = new FileProcurementStore(path.resolve(baseDir, 'procurement-store.json'));
+    }
+
+    if (!options?.deferInit) {
+      this.initPromise = this.ready();
+    }
+  }
+
+  public async ready(): Promise<void> {
+    if (this.initialized) return;
+    if (!this.initPromise) {
+      this.initPromise = this.initializeAsync();
+    }
+    await this.initPromise;
+  }
+
+  public getStorageHealth(): {
+    healthy: boolean;
+    driver: string;
+    seasonalRecords: number;
+    rbkRecords: number;
+    importBatches: number;
+    lastError?: string;
+  } {
+    return {
+      healthy: this.lastPersistError === null && this.seasonalRecords.length > 0 && this.rbkRecords.length > 0,
+      driver: this.adapter.driver,
+      seasonalRecords: this.seasonalRecords.length,
+      rbkRecords: this.rbkRecords.length,
+      importBatches: this.importHistory.length,
+      ...(this.lastPersistError ? { lastError: this.lastPersistError } : {}),
+    };
+  }
+
+  public async checkStorageHealth(): Promise<{
+    healthy: boolean;
+    driver: string;
+    seasonalRecords: number;
+    rbkRecords: number;
+    importBatches: number;
+    lastError?: string;
+  }> {
+    const adapterHealth = await this.adapter.healthCheck();
+    const base = this.getStorageHealth();
+    return {
+      ...base,
+      healthy: base.healthy && adapterHealth.healthy,
+      ...(adapterHealth.detail && !base.lastError ? { lastError: adapterHealth.detail } : {}),
+    };
   }
 
   private rebuildIndexes(): void {
@@ -450,54 +515,60 @@ export class ProcurementService {
     }
   }
 
-  private persistStore(): void {
+  private async persistStore(): Promise<void> {
+    const payload: PersistedProcurementStore = {
+      version: 1,
+      bootstrappedAt: new Date().toISOString(),
+      seasonalRecords: this.seasonalRecords,
+      rbkRecords: this.rbkRecords,
+      importHistory: this.importHistory,
+    };
     try {
-      const dir = path.dirname(this.storePath);
-      if (!fs.existsSync(dir)) {
-        fs.mkdirSync(dir, { recursive: true });
-      }
-      const payload: PersistedProcurementStore = {
-        version: 1,
-        bootstrappedAt: new Date().toISOString(),
-        seasonalRecords: this.seasonalRecords,
-        rbkRecords: this.rbkRecords,
-        importHistory: this.importHistory,
-      };
-      fs.writeFileSync(this.storePath, JSON.stringify(payload), 'utf8');
+      await this.adapter.save(payload);
+      this.lastPersistError = null;
     } catch (err) {
-      console.error('Failed to persist procurement-store.json:', err);
-    }
-  }
-
-  private initialize(): void {
-    if (fs.existsSync(this.storePath)) {
-      try {
-        const raw = fs.readFileSync(this.storePath, 'utf8');
-        const parsed = JSON.parse(raw) as PersistedProcurementStore;
-        if (
-          parsed &&
-          parsed.version === 1 &&
-          Array.isArray(parsed.seasonalRecords) &&
-          Array.isArray(parsed.rbkRecords) &&
-          Array.isArray(parsed.importHistory) &&
-          parsed.seasonalRecords.length > 0 &&
-          parsed.rbkRecords.length > 0
-        ) {
-          this.seasonalRecords = parsed.seasonalRecords;
-          this.rbkRecords = parsed.rbkRecords;
-          this.importHistory = parsed.importHistory;
-          this.rebuildIndexes();
-          return;
-        }
-      } catch (err) {
-        console.warn('Rebuilding procurement store from official CSVs due to unreadable cache:', err);
+      this.lastPersistError = err instanceof Error ? err.message : 'Failed to persist procurement store';
+      if (err instanceof PersistenceUnavailableError) {
+        throw err;
       }
+      throw new PersistenceUnavailableError(this.lastPersistError, err);
     }
-
-    this.bootstrapFromOfficialCsvs();
   }
 
-  public bootstrapFromOfficialCsvs(): void {
+  private async initializeAsync(): Promise<void> {
+    try {
+      const existing = await this.adapter.load();
+      if (
+        existing &&
+        existing.version === 1 &&
+        Array.isArray(existing.seasonalRecords) &&
+        Array.isArray(existing.rbkRecords) &&
+        Array.isArray(existing.importHistory) &&
+        existing.seasonalRecords.length > 0 &&
+        existing.rbkRecords.length > 0
+      ) {
+        this.seasonalRecords = existing.seasonalRecords;
+        this.rbkRecords = existing.rbkRecords;
+        this.importHistory = existing.importHistory;
+        this.rebuildIndexes();
+        this.lastPersistError = null;
+        this.initialized = true;
+        return;
+      }
+    } catch (err) {
+      // In Cloud Firestore mode, surface real persistence failure cleanly rather than hiding it
+      if (this.adapter.driver === 'firestore-admin') {
+        this.lastPersistError = err instanceof Error ? err.message : 'Failed to load procurement store';
+        throw err;
+      }
+      console.warn('Rebuilding local procurement store from official CSVs due to unreadable cache:', err);
+    }
+
+    await this.bootstrapFromOfficialCsvs();
+    this.initialized = true;
+  }
+
+  public async bootstrapFromOfficialCsvs(): Promise<void> {
     this.seasonalRecords = [];
     this.rbkRecords = [];
     this.importHistory = [];
@@ -517,7 +588,7 @@ export class ProcurementService {
       const verifiedOfficial: ProcurementDataSource =
         actualHash === seed.expectedSha256 ? 'OFFICIAL_CSV' : 'ADMIN_UPLOADED_UNVERIFIED';
 
-      this.ingestCsv({
+      await this.ingestCsv({
         fileName: seed.displayName,
         csvText: buf.toString('utf8'),
         requestedDatasetType: seed.datasetType,
@@ -525,13 +596,71 @@ export class ProcurementService {
         actorName: 'System Official Bootstrap',
         forcedDataSource: verifiedOfficial,
         customNote: seed.note,
+        skipPersist: true,
       });
     }
 
-    this.persistStore();
+    await this.persistStore();
   }
 
-  public ingestCsv(params: {
+  /**
+   * Idempotently merges records and import history from a legacy local procurement-store.json
+   * into the active persistence adapter (e.g. Cloud Firestore) with zero duplicates.
+   */
+  public async migrateFromLegacySnapshot(partial: Partial<PersistedProcurementStore>): Promise<{
+    seasonalAdded: number;
+    rbkAdded: number;
+    historyAdded: number;
+    duplicatesSkipped: number;
+  }> {
+    await this.ready();
+    let seasonalAdded = 0;
+    let rbkAdded = 0;
+    let historyAdded = 0;
+    let duplicatesSkipped = 0;
+
+    for (const rec of partial.seasonalRecords || []) {
+      const logicalKey = buildSeasonalLogicalKey(rec.district, rec.commodity, rec.season);
+      if (this.seasonalHashes.has(rec.recordHash) || this.seasonalLogicalKeys.has(logicalKey)) {
+        duplicatesSkipped += 1;
+        continue;
+      }
+      this.seasonalRecords.push({ ...rec });
+      this.seasonalHashes.add(rec.recordHash);
+      this.seasonalLogicalKeys.add(logicalKey);
+      seasonalAdded += 1;
+    }
+
+    for (const rec of partial.rbkRecords || []) {
+      if (this.rbkHashes.has(rec.recordHash)) {
+        duplicatesSkipped += 1;
+        continue;
+      }
+      this.rbkRecords.push({ ...rec });
+      this.rbkHashes.add(rec.recordHash);
+      rbkAdded += 1;
+    }
+
+    const existingBatchIds = new Set(this.importHistory.map((h) => h.id));
+    for (const item of partial.importHistory || []) {
+      if (existingBatchIds.has(item.id) || this.importedFileHashes.has(item.fileHash)) {
+        duplicatesSkipped += 1;
+        continue;
+      }
+      this.importHistory.push({ ...item });
+      existingBatchIds.add(item.id);
+      this.importedFileHashes.set(item.fileHash, item.id);
+      historyAdded += 1;
+    }
+
+    if (seasonalAdded > 0 || rbkAdded > 0 || historyAdded > 0) {
+      await this.persistStore();
+    }
+
+    return { seasonalAdded, rbkAdded, historyAdded, duplicatesSkipped };
+  }
+
+  public async ingestCsv(params: {
     fileName: string;
     csvText: string;
     requestedDatasetType?: ProcurementDatasetType | 'auto';
@@ -539,7 +668,8 @@ export class ProcurementService {
     actorName: string;
     forcedDataSource?: ProcurementDataSource;
     customNote?: string;
-  }): ProcurementImportResult {
+    skipPersist?: boolean;
+  }): Promise<ProcurementImportResult> {
     const cleanFileName = String(params.fileName || 'upload.csv')
       .replace(/[^a-zA-Z0-9._ -]/g, '_')
       .slice(0, 120);
@@ -864,17 +994,13 @@ export class ProcurementService {
     let committed = false;
 
     if (params.mode === 'commit') {
+      const prevSeasonalLen = this.seasonalRecords.length;
+      const prevRbkLen = this.rbkRecords.length;
+
       if (schema.datasetType === 'seasonal' && newSeasonal.length > 0) {
         this.seasonalRecords.push(...newSeasonal);
-        for (const rec of newSeasonal) {
-          this.seasonalHashes.add(rec.recordHash);
-          this.seasonalLogicalKeys.add(buildSeasonalLogicalKey(rec.district, rec.commodity, rec.season));
-        }
       } else if (schema.datasetType === 'rbk' && newRbk.length > 0) {
         this.rbkRecords.push(...newRbk);
-        for (const rec of newRbk) {
-          this.rbkHashes.add(rec.recordHash);
-        }
       }
 
       batchRecord = {
@@ -899,9 +1025,21 @@ export class ProcurementService {
       };
 
       this.importHistory.unshift(batchRecord);
-      this.importedFileHashes.set(fileHash, batchId);
+      this.rebuildIndexes();
+
+      if (!params.skipPersist) {
+        try {
+          await this.persistStore();
+        } catch (err) {
+          // Roll back in-memory mutations so failed persistence never appears committed
+          this.seasonalRecords.length = prevSeasonalLen;
+          this.rbkRecords.length = prevRbkLen;
+          this.importHistory.shift();
+          this.rebuildIndexes();
+          throw err;
+        }
+      }
       committed = true;
-      this.persistStore();
     }
 
     return {

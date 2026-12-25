@@ -1,4 +1,5 @@
 import { DailyMarketRow } from './analyticsEngine';
+import { getAuthHeaders } from './liveApi';
 import {
   buildSha256MerkleTree,
   computeDigest,
@@ -314,13 +315,26 @@ export async function testPayloadAgainstWaf(
 ): Promise<WafTestResponse> {
   const res = await fetch('/api/security/waf-test', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: getAuthHeaders(),
     body: JSON.stringify({ payload, probeMode }),
   });
-  const data = (await res.json()) as Partial<WafTestResponse>;
+  const data = (await res.json().catch(() => ({}))) as Partial<WafTestResponse> & { message?: string };
+  if (res.status === 401 || (res.status === 403 && data.blocked === undefined)) {
+    return {
+      statusCode: res.status,
+      blocked: false,
+      rateLimited: false,
+      matchedRule: `RBAC-${res.status}`,
+      vector: 'AUTH_REQUIRED',
+      severity: 'HIGH',
+      owasp: 'OWASP A01:2021 Access Control',
+      description: data.message || 'Admin sign-in is required to execute server-side WAF penetration probes.',
+      latencyMs: 0,
+    };
+  }
   return {
     statusCode: res.status,
-    blocked: Boolean(data.blocked || res.status === 403 || res.status === 429),
+    blocked: Boolean(data.blocked || res.status === 429),
     rateLimited: Boolean(data.rateLimited || res.status === 429),
     matchedRule: data.matchedRule || (res.ok ? 'CLEAN' : `HTTP-${res.status}`),
     vector: data.vector || 'NONE',
@@ -336,7 +350,7 @@ export async function testPayloadAgainstWaf(
 export async function resetWafRateWindow(): Promise<void> {
   await fetch('/api/security/waf-test', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: getAuthHeaders(),
     body: JSON.stringify({ resetWindow: true }),
   }).catch(() => {});
 }
@@ -610,7 +624,7 @@ export async function executeResolutionHandshake(
   try {
     const res = await fetch('/api/security/resolve', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: getAuthHeaders(),
       body: JSON.stringify({
         incidentId: incident.id,
         vector: incident.vector,
